@@ -16,12 +16,21 @@
       beam: "rgba(255, 238, 172, 0.62)",
       night: false,
       sun: { x: 760, y: 142 },
-      receiver: { x: 490, y: 250, radius: 14 },
+      receivers: [
+        { id: "sunwell", x: 490, y: 250, radius: 14, chargeRate: 28 },
+        { id: "west-bloom", x: 276, y: 274, radius: 13, chargeRate: 25 },
+        { id: "east-bloom", x: 818, y: 264, radius: 13, chargeRate: 25 },
+      ],
       bumperWalls: [
         { type: "bumper", start: { x: 505.5, y: 301 }, end: { x: 550.5, y: 379 } },
         { type: "bumper", start: { x: 468, y: 264 }, end: { x: 494, y: 336 } },
         { type: "bumper", start: { x: 738, y: 292 }, end: { x: 785, y: 336 } },
       ],
+      beamBlockers: [
+        { type: "blocker", start: { x: 150, y: 254 }, end: { x: 216, y: 280 } },
+        { type: "blocker", start: { x: 859, y: 286 }, end: { x: 919, y: 254 } },
+      ],
+      hazards: [],
       foliage: ["#54784c", "#405f46", "#71915a"],
     },
     {
@@ -33,11 +42,23 @@
       beam: "rgba(179, 226, 242, 0.62)",
       night: true,
       sun: { x: 752, y: 135 },
-      receiver: { x: 490, y: 250, radius: 14 },
+      receivers: [
+        { id: "moonwell", x: 490, y: 250, radius: 14, chargeRate: 28 },
+        { id: "west-bloom", x: 276, y: 274, radius: 13, chargeRate: 25 },
+        { id: "east-bloom", x: 818, y: 264, radius: 13, chargeRate: 25 },
+      ],
       bumperWalls: [
         { type: "bumper", start: { x: 505.5, y: 301 }, end: { x: 550.5, y: 379 } },
         { type: "bumper", start: { x: 468, y: 264 }, end: { x: 494, y: 336 } },
         { type: "bumper", start: { x: 738, y: 292 }, end: { x: 785, y: 336 } },
+      ],
+      beamBlockers: [
+        { type: "blocker", start: { x: 150, y: 254 }, end: { x: 216, y: 280 } },
+        { type: "blocker", start: { x: 859, y: 286 }, end: { x: 919, y: 254 } },
+      ],
+      hazards: [
+        { id: "knot-west", x: 500, y: 449, radius: 15, period: 14, activeDuration: 3, warningDuration: 3, phaseOffset: 11 },
+        { id: "knot-east", x: 700, y: 449, radius: 15, period: 14, activeDuration: 3, warningDuration: 3, phaseOffset: 5 },
       ],
       foliage: ["#42625d", "#354b55", "#608078"],
     },
@@ -48,6 +69,16 @@
     elapsedTime: 0,
     deltaTime: 0,
     currentLevel: 0,
+    gameOver: false,
+    debugCollisions: false,
+    receiverProgress: LEVELS.map((level) =>
+      level.receivers.map((receiver) => ({
+        id: receiver.id,
+        charge: 0,
+        activated: false,
+        activatedAt: null,
+      })),
+    ),
     player: {
       x: 220,
       y: 438,
@@ -87,11 +118,13 @@
     "Space",
     "Digit1",
     "Digit2",
+    "F3",
   ]);
   const TERRACE_BOUNDS = { left: 38, right: 922 };
-  const SOLID_OBSTACLES = [
-    { x: 347, y: 459, width: 34, height: 17 },
-    { x: 823, y: 456, width: 36, height: 18 },
+  const SOLID_COLLIDERS = [
+    { type: "circle", x: 364, y: 467, radius: 10, category: "rock" },
+    { type: "rect", x: 310, y: 460, width: 24, height: 20, category: "rock" },
+    { type: "circle", x: 841, y: 464, radius: 12, category: "rock" },
   ];
   const MAX_VEHICLE_SPEED = 148;
 
@@ -223,7 +256,7 @@
       player.y += player.velocityY * deltaTime;
     }
 
-    updateVehicle(vehicle, input, deltaTime) {
+    updateVehicle(vehicle, input, deltaTime, colliders = SOLID_COLLIDERS) {
       const fixedStep = 1 / 120;
       const stepCount = Math.max(1, Math.ceil(deltaTime / fixedStep));
       const stepDuration = deltaTime / stepCount;
@@ -234,12 +267,17 @@
         Number(input.isDown("KeyD") || input.isDown("ArrowRight")) -
         Number(input.isDown("KeyA") || input.isDown("ArrowLeft"));
 
+      let firstImpact = null;
       for (let step = 0; step < stepCount; step += 1) {
-        this.stepVehicle(vehicle, throttle, steering, stepDuration);
+        const impact = this.stepVehicle(vehicle, throttle, steering, stepDuration, colliders);
+        if (impact && (!firstImpact || impact.category === "hazard")) {
+          firstImpact = impact;
+        }
       }
+      return firstImpact;
     }
 
-    stepVehicle(vehicle, throttle, steering, deltaTime) {
+    stepVehicle(vehicle, throttle, steering, deltaTime, colliders) {
       const model = vehicle.state;
       const { position, velocity, acceleration } = model;
       model.throttleInput += (throttle - model.throttleInput) * Math.min(1, deltaTime * 9);
@@ -257,10 +295,8 @@
 
       const previousX = position.x;
       position.x += velocity.x * deltaTime;
-      const impactSpeed = this.collision.resolveVehicleMotion(vehicle, previousX, SOLID_OBSTACLES);
-      if (impactSpeed > 12) {
-        model.suspensionVelocity += Math.min(impactSpeed * 0.035, 4);
-      }
+      const impact = this.collision.detectVehicleImpact(vehicle, previousX, colliders);
+      this.collision.resolveVehicleImpact(vehicle, impact);
 
       position.y += velocity.y * deltaTime;
       model.wheelRotation += (velocity.x / 14) * deltaTime;
@@ -276,34 +312,47 @@
 
       model.reflectorRotation +=
         (model.targetReflectorRotation - model.reflectorRotation) * Math.min(1, deltaTime * 8);
+      return impact;
     }
   }
 
   class Optics {
+    constructor(collision) {
+      this.collision = collision;
+    }
+
     getScene(level, vehicle) {
       const source = level.sun;
-      const surfaces = [vehicle.getReflectorSurface(), ...level.bumperWalls, ...(level.extraReflectors ?? [])];
+      const surfaces = [
+        vehicle.getReflectorSurface(),
+        ...level.bumperWalls,
+        ...level.beamBlockers,
+        ...(level.extraReflectors ?? []),
+      ];
       const vertex = vehicle.getReflectorPoint(0, REFLECTOR_DEPTH);
       const incoming = this.normalize(this.subtract(vertex, source));
-      const trace = this.traceMultipleReflections(source, incoming, surfaces, 6, level.receiver);
-      const bumperBounces = trace.reflections.filter((reflection) => reflection.type === "bumper").length;
-      const receiverCharged = trace.receiverHit && bumperBounces > 0;
+      const trace = this.traceMultipleReflections(source, incoming, surfaces, 6, level.receivers);
+      const receiverCharged = trace.receiverHits.length > 0;
 
       return {
         source,
-        receiver: level.receiver,
+        receivers: level.receivers,
         segments: trace.segments,
         reflections: trace.reflections,
-        bumperBounces,
+        blockerImpacts: trace.blockerImpacts,
+        receiverHits: trace.receiverHits,
+        bumperBounces: trace.bumperBounces,
         receiverCharged,
         aligned: receiverCharged,
         beamColor: level.beam,
       };
     }
 
-    traceMultipleReflections(origin, direction, surfaces, maxReflections = 6, receiver = null) {
+    traceMultipleReflections(origin, direction, surfaces, maxReflections = 6, receivers = []) {
       const segments = [];
       const reflections = [];
+      const receiverHits = new Map();
+      const blockerImpacts = [];
       let rayOrigin = origin;
       let rayDirection = this.normalize(direction);
       let bumperBounces = 0;
@@ -318,14 +367,23 @@
         });
 
         const maxDistance = closestHit ? closestHit.distance : 1200;
-        const receiverHit = receiver
-          ? this.intersectReceiver(rayOrigin, rayDirection, maxDistance, receiver)
-          : null;
-        const segmentEnd = receiverHit && bumperBounces > 0
-          ? receiverHit.point
-          : closestHit
-            ? closestHit.point
-            : this.add(rayOrigin, this.scale(rayDirection, maxDistance));
+        if (bumperBounces > 0) {
+          receivers.forEach((receiver) => {
+            if (receiverHits.has(receiver.id)) return;
+            const hit = this.intersectReceiver(rayOrigin, rayDirection, maxDistance, receiver);
+            if (hit) {
+              receiverHits.set(receiver.id, {
+                id: receiver.id,
+                point: hit.point,
+                bumperBounces,
+              });
+            }
+          });
+        }
+
+        const segmentEnd = closestHit
+          ? closestHit.point
+          : this.add(rayOrigin, this.scale(rayDirection, maxDistance));
         segments.push({
           start: rayOrigin,
           end: segmentEnd,
@@ -333,15 +391,31 @@
           bumperBounces,
         });
 
-        if (receiverHit && bumperBounces > 0) {
-          return { segments, reflections, direction: rayDirection, receiverHit: true };
-        }
         if (!closestHit) {
-          return { segments, reflections, direction: rayDirection, receiverHit: false };
+          return {
+            segments,
+            reflections,
+            direction: rayDirection,
+            bumperBounces,
+            receiverHits: Array.from(receiverHits.values()),
+            blockerImpacts,
+          };
+        }
+
+        const surface = surfaces[closestHit.surfaceIndex];
+        if (surface.type === "blocker") {
+          blockerImpacts.push({ point: closestHit.point, surfaceIndex: closestHit.surfaceIndex });
+          return {
+            segments,
+            reflections,
+            direction: rayDirection,
+            bumperBounces,
+            receiverHits: Array.from(receiverHits.values()),
+            blockerImpacts,
+          };
         }
 
         const outgoing = this.reflect(rayDirection, closestHit.normal);
-        const surface = surfaces[closestHit.surfaceIndex];
         reflections.push({
           point: closestHit.point,
           normal: closestHit.normal,
@@ -357,12 +431,18 @@
         rayDirection = outgoing;
       }
 
-      const receiverHit = receiver ? this.intersectReceiver(rayOrigin, rayDirection, 1200, receiver) : null;
+      if (bumperBounces > 0) {
+        receivers.forEach((receiver) => {
+          if (receiverHits.has(receiver.id)) return;
+          const hit = this.intersectReceiver(rayOrigin, rayDirection, 1200, receiver);
+          if (hit) {
+            receiverHits.set(receiver.id, { id: receiver.id, point: hit.point, bumperBounces });
+          }
+        });
+      }
       segments.push({
         start: rayOrigin,
-        end: receiverHit && bumperBounces > 0
-          ? receiverHit.point
-          : this.add(rayOrigin, this.scale(rayDirection, 1200)),
+        end: this.add(rayOrigin, this.scale(rayDirection, 1200)),
         reflected: reflections.length > 0,
         bumperBounces,
       });
@@ -370,7 +450,9 @@
         segments,
         reflections,
         direction: rayDirection,
-        receiverHit: Boolean(receiverHit && bumperBounces > 0),
+        bumperBounces,
+        receiverHits: Array.from(receiverHits.values()),
+        blockerImpacts,
       };
     }
 
@@ -378,30 +460,10 @@
       if (surface.type === "parabola") {
         return this.intersectParabola(origin, direction, surface);
       }
-      if (surface.type === "bumper") {
-        return this.intersectSegment(origin, direction, surface);
+      if (surface.type === "bumper" || surface.type === "blocker") {
+        return this.collision.raySegmentIntersection(origin, direction, surface);
       }
       return null;
-    }
-
-    intersectSegment(origin, direction, segment) {
-      const wallDirection = this.subtract(segment.end, segment.start);
-      const offset = this.subtract(segment.start, origin);
-      const denominator = this.cross(direction, wallDirection);
-      if (Math.abs(denominator) < 1e-8) {
-        return null;
-      }
-
-      const distance = this.cross(offset, wallDirection) / denominator;
-      const wallPosition = this.cross(offset, direction) / denominator;
-      if (distance <= 0.01 || wallPosition < 0 || wallPosition > 1) {
-        return null;
-      }
-      return {
-        distance,
-        point: this.add(origin, this.scale(direction, distance)),
-        normal: this.normalize({ x: -wallDirection.y, y: wallDirection.x }),
-      };
     }
 
     intersectReceiver(origin, direction, maxDistance, receiver) {
@@ -531,6 +593,99 @@
     }
   }
 
+  class HazardManager {
+    constructor(levels) {
+      this.levelTimes = levels.map(() => 0);
+      this.runtime = levels.map((level) =>
+        level.hazards.map(() => ({ state: "inactive", growth: 0.45, warningProgress: 0 })),
+      );
+    }
+
+    update(levelIndex, deltaTime) {
+      const level = LEVELS[levelIndex];
+      this.levelTimes[levelIndex] += deltaTime;
+      const elapsedTime = this.levelTimes[levelIndex];
+
+      return level.hazards.map((hazard, index) => {
+        const cycle = (elapsedTime + hazard.phaseOffset) % hazard.period;
+        const warningStart = hazard.period - hazard.warningDuration;
+        const status =
+          cycle < hazard.activeDuration
+            ? "active"
+            : cycle >= warningStart
+              ? "warning"
+              : "inactive";
+        const warningProgress =
+          status === "warning" ? (cycle - warningStart) / hazard.warningDuration : 0;
+        const runtime = this.runtime[levelIndex][index];
+        const targetGrowth =
+          status === "active"
+            ? 1.08 + Math.sin(elapsedTime * 8 + index) * 0.07
+            : status === "warning"
+              ? 0.72 + warningProgress * 0.25
+              : 0.45;
+        runtime.state = status;
+        runtime.warningProgress = warningProgress;
+        runtime.growth += (targetGrowth - runtime.growth) * Math.min(1, deltaTime * 4);
+
+        return {
+          ...hazard,
+          state: runtime.state,
+          growth: runtime.growth,
+          warningProgress: runtime.warningProgress,
+          currentRadius: hazard.radius * runtime.growth,
+        };
+      });
+    }
+
+    reset() {
+      this.levelTimes.fill(0);
+      this.runtime.forEach((hazards) => {
+        hazards.forEach((hazard) => {
+          hazard.state = "inactive";
+          hazard.growth = 0.45;
+          hazard.warningProgress = 0;
+        });
+      });
+    }
+  }
+
+  class ReceiverManager {
+    update(levelIndex, receivers, opticalScene, deltaTime) {
+      const hitNodes = new Set(
+        opticalScene.receiverHits
+          .filter((hit) => hit.bumperBounces > 0)
+          .map((hit) => hit.id),
+      );
+      const progress = state.receiverProgress[levelIndex];
+
+      progress.forEach((node) => {
+        if (node.activated || !hitNodes.has(node.id)) {
+          return;
+        }
+        const receiver = receivers.find((candidate) => candidate.id === node.id);
+        if (!receiver) {
+          throw new Error(`Receiver progress references unknown receiver "${node.id}".`);
+        }
+        node.charge = Math.min(100, node.charge + receiver.chargeRate * deltaTime);
+        node.activated = node.charge >= 100;
+        if (node.activated) {
+          node.activatedAt = state.elapsedTime;
+        }
+      });
+    }
+
+    reset() {
+      state.receiverProgress.forEach((level) => {
+        level.forEach((node) => {
+          node.charge = 0;
+          node.activated = false;
+          node.activatedAt = null;
+        });
+      });
+    }
+  }
+
   class Collision {
     overlaps(first, second) {
       return (
@@ -539,6 +694,42 @@
         first.y < second.y + second.height &&
         first.y + first.height > second.y
       );
+    }
+
+    circlesOverlap(first, second) {
+      const dx = first.x - second.x;
+      const dy = first.y - second.y;
+      const radius = first.radius + second.radius;
+      return dx * dx + dy * dy <= radius * radius;
+    }
+
+    circleIntersectsRectangle(circle, rectangle) {
+      const closestX = Math.max(rectangle.x, Math.min(circle.x, rectangle.x + rectangle.width));
+      const closestY = Math.max(rectangle.y, Math.min(circle.y, rectangle.y + rectangle.height));
+      const dx = circle.x - closestX;
+      const dy = circle.y - closestY;
+      return dx * dx + dy * dy <= circle.radius * circle.radius;
+    }
+
+    raySegmentIntersection(origin, direction, segment) {
+      const wallDirection = { x: segment.end.x - segment.start.x, y: segment.end.y - segment.start.y };
+      const offset = { x: segment.start.x - origin.x, y: segment.start.y - origin.y };
+      const cross = direction.x * wallDirection.y - direction.y * wallDirection.x;
+      if (Math.abs(cross) < 1e-8) {
+        return null;
+      }
+
+      const distance = (offset.x * wallDirection.y - offset.y * wallDirection.x) / cross;
+      const wallPosition = (offset.x * direction.y - offset.y * direction.x) / cross;
+      if (distance <= 0.01 || wallPosition < 0 || wallPosition > 1) {
+        return null;
+      }
+      const length = Math.hypot(wallDirection.x, wallDirection.y) || 1;
+      return {
+        distance,
+        point: { x: origin.x + direction.x * distance, y: origin.y + direction.y * distance },
+        normal: { x: -wallDirection.y / length, y: wallDirection.x / length },
+      };
     }
 
     getVehicleBounds(vehicle, position = vehicle.state.position) {
@@ -564,58 +755,118 @@
       return { x: left, y: top, width: right - left, height: bottom - top };
     }
 
-    resolveVehicleMotion(vehicle, previousX, obstacles) {
+    detectVehicleImpact(vehicle, previousX, colliders) {
       const model = vehicle.state;
       const previousBounds = this.getVehicleBounds(vehicle, { ...model.position, x: previousX });
-      let bounds = this.getVehicleBounds(vehicle);
+      const bounds = this.getVehicleBounds(vehicle);
       const direction = Math.sign(model.position.x - previousX);
-      let impactSpeed = 0;
+      const sweptTop = Math.min(previousBounds.y, bounds.y);
+      const sweptBottom = Math.max(previousBounds.y + previousBounds.height, bounds.y + bounds.height);
+
+      for (const collider of colliders) {
+        if (
+          collider.category === "hazard" &&
+          collider.type === "circle" &&
+          this.circleIntersectsRectangle(collider, bounds)
+        ) {
+          return {
+            category: collider.category,
+            collider,
+            positionX: previousX,
+            direction,
+            impactSpeed: Math.abs(model.velocity.x),
+          };
+        }
+      }
 
       if (direction !== 0) {
-        for (const obstacle of obstacles) {
-          const overlapsVertically =
-            Math.max(previousBounds.y + previousBounds.height, bounds.y + bounds.height) > obstacle.y &&
-            Math.min(previousBounds.y, bounds.y) < obstacle.y + obstacle.height;
-          if (!overlapsVertically) {
+        for (const collider of colliders) {
+          if (collider.type === "circle") {
+            const verticalGap = Math.max(sweptTop - collider.y, 0, collider.y - sweptBottom);
+            if (verticalGap > collider.radius) continue;
+
+            const halfWidth = Math.max(previousBounds.width, bounds.width) / 2;
+            const horizontalReach = halfWidth + Math.sqrt(collider.radius ** 2 - verticalGap ** 2);
+            const contactX = collider.x - direction * horizontalReach;
+            const crossed = direction > 0
+              ? previousX <= contactX && model.position.x >= contactX
+              : previousX >= contactX && model.position.x <= contactX;
+            if (crossed) {
+              return {
+                category: collider.category,
+                collider,
+                positionX: contactX,
+                direction,
+                impactSpeed: Math.abs(model.velocity.x),
+              };
+            }
             continue;
           }
 
-          const crossedObstacle =
-            (direction > 0 &&
-              previousBounds.x + previousBounds.width <= obstacle.x &&
-              bounds.x + bounds.width >= obstacle.x) ||
-            (direction < 0 &&
-              previousBounds.x >= obstacle.x + obstacle.width &&
-              bounds.x <= obstacle.x + obstacle.width);
-          if (crossedObstacle) {
-            impactSpeed = Math.abs(model.velocity.x);
+          const overlapsVertically =
+            sweptBottom > collider.y && sweptTop < collider.y + collider.height;
+          const crossed =
+            overlapsVertically &&
+            ((direction > 0 &&
+              previousBounds.x + previousBounds.width <= collider.x &&
+              bounds.x + bounds.width >= collider.x) ||
+              (direction < 0 &&
+                previousBounds.x >= collider.x + collider.width &&
+                bounds.x <= collider.x + collider.width));
+          if (crossed) {
             if (direction > 0) {
-              model.position.x += obstacle.x - (bounds.x + bounds.width);
-            } else {
-              model.position.x += obstacle.x + obstacle.width - bounds.x;
+              return {
+                category: collider.category,
+                collider,
+                positionX: model.position.x + collider.x - (bounds.x + bounds.width),
+                direction,
+                impactSpeed: Math.abs(model.velocity.x),
+              };
             }
-            model.velocity.x = 0;
-            bounds = this.getVehicleBounds(vehicle);
-            break;
+            return {
+              category: collider.category,
+              collider,
+              positionX: model.position.x + collider.x + collider.width - bounds.x,
+              direction,
+              impactSpeed: Math.abs(model.velocity.x),
+            };
           }
         }
       }
 
       if (bounds.x < TERRACE_BOUNDS.left) {
-        model.position.x += TERRACE_BOUNDS.left - bounds.x;
-        if (model.velocity.x < 0) {
-          impactSpeed = Math.max(impactSpeed, Math.abs(model.velocity.x));
-          model.velocity.x = 0;
+        if (direction < 0) {
+          return {
+            category: "boundary",
+            positionX: model.position.x + TERRACE_BOUNDS.left - bounds.x,
+            direction,
+            impactSpeed: Math.abs(model.velocity.x),
+          };
         }
       } else if (bounds.x + bounds.width > TERRACE_BOUNDS.right) {
-        model.position.x -= bounds.x + bounds.width - TERRACE_BOUNDS.right;
-        if (model.velocity.x > 0) {
-          impactSpeed = Math.max(impactSpeed, Math.abs(model.velocity.x));
-          model.velocity.x = 0;
+        if (direction > 0) {
+          return {
+            category: "boundary",
+            positionX: model.position.x - (bounds.x + bounds.width - TERRACE_BOUNDS.right),
+            direction,
+            impactSpeed: Math.abs(model.velocity.x),
+          };
         }
       }
 
-      return impactSpeed;
+      return null;
+    }
+
+    resolveVehicleImpact(vehicle, impact) {
+      if (!impact) {
+        return;
+      }
+      vehicle.state.position.x = impact.positionX;
+      vehicle.state.velocity.x = 0;
+      if (impact.impactSpeed > 12) {
+        vehicle.state.suspensionVelocity += Math.min(impact.impactSpeed * 0.035, 4);
+      }
+      return impact;
     }
   }
 
@@ -624,7 +875,7 @@
       this.context = context;
     }
 
-    render(level, player, vehicle, scene, elapsedTime) {
+    render(level, player, vehicle, scene, elapsedTime, receiverProgress, hazards, debugData) {
       const context = this.context;
       const sky = context.createLinearGradient(0, 0, 0, HEIGHT);
       sky.addColorStop(0, level.sky[0]);
@@ -642,13 +893,18 @@
       this.drawBonsai(level, { x: 790, y: 351, scale: 0.98, lean: 1 });
       this.drawBonsai(level, { x: 504, y: 411, scale: 0.63, lean: -1 });
       this.drawGardenDetails(level, elapsedTime);
+      this.drawBranchKnots(hazards, elapsedTime, level.accent);
       this.drawBumperWalls(level, elapsedTime, level.accent);
+      this.drawBeamBlockers(level);
       this.drawBeam(scene);
       this.drawWallImpacts(scene, elapsedTime, level.accent);
-      this.drawReceiver(scene, elapsedTime, level.accent);
+      this.drawReceivers(level.receivers, receiverProgress, scene, elapsedTime, level.accent);
       this.drawVehicle(vehicle, level);
       this.drawPlayer(player);
       this.drawFireflies(level, elapsedTime);
+      if (debugData) {
+        this.drawCollisionDebug(debugData, level);
+      }
     }
 
     drawAtmosphere(level, elapsedTime) {
@@ -823,6 +1079,27 @@
       });
     }
 
+    drawBeamBlockers(level) {
+      const context = this.context;
+      level.beamBlockers.forEach((blocker) => {
+        context.save();
+        context.lineCap = "round";
+        context.strokeStyle = "rgba(25, 30, 27, 0.94)";
+        context.lineWidth = 13;
+        context.beginPath();
+        context.moveTo(blocker.start.x, blocker.start.y);
+        context.lineTo(blocker.end.x, blocker.end.y);
+        context.stroke();
+        context.strokeStyle = "#79583b";
+        context.lineWidth = 8;
+        context.stroke();
+        context.strokeStyle = "rgba(207, 165, 105, 0.46)";
+        context.lineWidth = 2;
+        context.stroke();
+        context.restore();
+      });
+    }
+
     drawBeam(scene) {
       const context = this.context;
       context.save();
@@ -877,33 +1154,123 @@
         context.stroke();
         context.restore();
       });
+      scene.blockerImpacts.forEach((impact, index) => {
+        const pulse = (Math.sin(elapsedTime * 6 + index) + 1) * 0.5;
+        context.save();
+        context.globalAlpha = 0.18 + pulse * 0.2;
+        context.fillStyle = "#c5d5c4";
+        context.shadowColor = "#e9f1d8";
+        context.shadowBlur = 9;
+        context.beginPath();
+        context.arc(impact.point.x, impact.point.y, 3 + pulse, 0, Math.PI * 2);
+        context.fill();
+        context.restore();
+      });
     }
 
-    drawReceiver(scene, elapsedTime, accent) {
+    drawReceivers(receivers, progress, scene, elapsedTime, accent) {
       const context = this.context;
-      const receiver = scene.receiver;
-      const pulse = 0.75 + Math.sin(elapsedTime * 3) * 0.12;
-      context.save();
-      context.globalAlpha = scene.aligned ? pulse : 0.52;
-      context.strokeStyle = scene.aligned ? accent : "#a8b8a6";
-      context.lineWidth = scene.aligned ? 2.5 : 1.5;
-      context.shadowColor = accent;
-      context.shadowBlur = scene.aligned ? 17 : 5;
-      context.beginPath();
-      context.arc(receiver.x, receiver.y, receiver.radius, 0, Math.PI * 2);
-      context.stroke();
-      context.beginPath();
-      context.moveTo(receiver.x - receiver.radius - 6, receiver.y);
-      context.lineTo(receiver.x + receiver.radius + 6, receiver.y);
-      context.moveTo(receiver.x, receiver.y - receiver.radius - 6);
-      context.lineTo(receiver.x, receiver.y + receiver.radius + 6);
-      context.stroke();
-      if (scene.aligned) {
-        context.fillStyle = accent;
+      receivers.forEach((receiver) => {
+        const status = progress.find((node) => node.id === receiver.id);
+        const charge = status ? status.charge : 0;
+        const activated = status ? status.activated : false;
+        const hit = scene.receiverHits.some((entry) => entry.id === receiver.id);
+        const pulse = activated
+          ? 0.76 + Math.sin((elapsedTime - status.activatedAt) * 4) * 0.18
+          : 0.4 + charge * 0.004;
+        const color = activated || hit ? accent : "#aab9a4";
+
+        context.save();
+        context.translate(receiver.x, receiver.y);
+        context.globalAlpha = 0.78;
+        context.fillStyle = "rgba(16, 29, 31, 0.8)";
         context.beginPath();
-        context.arc(receiver.x, receiver.y, 4, 0, Math.PI * 2);
+        context.arc(0, 0, receiver.radius + 3, 0, Math.PI * 2);
         context.fill();
-      }
+
+        context.strokeStyle = "rgba(206, 214, 174, 0.42)";
+        context.lineWidth = 1.5;
+        context.beginPath();
+        context.arc(0, 0, receiver.radius, 0, Math.PI * 2);
+        context.stroke();
+
+        if (charge > 0) {
+          context.strokeStyle = color;
+          context.lineWidth = 3;
+          context.shadowColor = color;
+          context.shadowBlur = 9 + pulse * 7;
+          context.beginPath();
+          context.arc(0, 0, receiver.radius + 4, -Math.PI / 2, -Math.PI / 2 + (charge / 100) * Math.PI * 2);
+          context.stroke();
+        }
+
+        context.shadowColor = hit || activated ? color : "transparent";
+        context.shadowBlur = activated ? 17 : hit ? 12 : 0;
+        context.fillStyle = `rgba(169, 210, 183, ${0.18 + charge * 0.004})`;
+        context.beginPath();
+        context.arc(0, 0, receiver.radius * 0.56, 0, Math.PI * 2);
+        context.fill();
+        context.strokeStyle = color;
+        context.lineWidth = 1.4;
+        context.beginPath();
+        context.arc(0, 0, receiver.radius * 0.35, 0, Math.PI * 2);
+        context.stroke();
+        context.beginPath();
+        context.moveTo(-4, 0);
+        context.lineTo(4, 0);
+        context.moveTo(0, -4);
+        context.lineTo(0, 4);
+        context.stroke();
+
+        context.shadowBlur = 0;
+        context.fillStyle = activated ? accent : "#e4e9d4";
+        context.font = "10px Trebuchet MS, sans-serif";
+        context.textAlign = "center";
+        context.fillText(`${Math.floor(charge)}%`, 0, receiver.radius + 16);
+        context.restore();
+      });
+    }
+
+    drawCollisionDebug(debugData, level) {
+      const context = this.context;
+      context.save();
+      context.lineWidth = 1.5;
+      context.setLineDash([5, 3]);
+      context.strokeStyle = "#ff53d8";
+      const vehicle = debugData.vehicleBounds;
+      context.strokeRect(vehicle.x, vehicle.y, vehicle.width, vehicle.height);
+
+      debugData.colliders.forEach((collider) => {
+        context.strokeStyle = collider.category === "hazard" ? "#ff554f" : "#54e8ff";
+        context.beginPath();
+        if (collider.type === "circle") {
+          context.arc(collider.x, collider.y, collider.radius, 0, Math.PI * 2);
+          context.stroke();
+        } else {
+          context.strokeRect(collider.x, collider.y, collider.width, collider.height);
+        }
+      });
+
+      debugData.hazards.forEach((hazard) => {
+        context.strokeStyle = hazard.state === "active" ? "#ff554f" : "#ffc95c";
+        context.beginPath();
+        context.arc(hazard.x, hazard.y, hazard.currentRadius, 0, Math.PI * 2);
+        context.stroke();
+      });
+      level.bumperWalls.forEach((wall) => {
+        context.strokeStyle = "#ffe95d";
+        context.beginPath();
+        context.moveTo(wall.start.x, wall.start.y);
+        context.lineTo(wall.end.x, wall.end.y);
+        context.stroke();
+      });
+      level.beamBlockers.forEach((blocker) => {
+        context.strokeStyle = "#ff8c56";
+        context.beginPath();
+        context.moveTo(blocker.start.x, blocker.start.y);
+        context.lineTo(blocker.end.x, blocker.end.y);
+        context.stroke();
+      });
       context.restore();
     }
 
@@ -1083,6 +1450,63 @@
       context.bezierCurveTo(249, 443, 353, 457, 477, 447);
       context.bezierCurveTo(625, 436, 730, 454, 899, 443);
       context.stroke();
+    }
+
+    drawBranchKnots(hazards, elapsedTime, accent) {
+      const context = this.context;
+      hazards.forEach((hazard, index) => {
+        const warning = hazard.state === "warning";
+        const active = hazard.state === "active";
+        const pulse = (Math.sin(elapsedTime * (active ? 9 : 3) + index) + 1) * 0.5;
+        const bark = active ? "#9b513e" : "#75533a";
+        context.save();
+        context.translate(hazard.x, hazard.y);
+        context.scale(hazard.growth, hazard.growth);
+
+        if (warning || active) {
+          context.globalAlpha = active ? 0.18 + pulse * 0.16 : 0.12 + pulse * 0.12;
+          context.fillStyle = active ? "#ff7551" : "#f3ca69";
+          context.beginPath();
+          context.arc(0, 0, hazard.radius + 12 + pulse * 4, 0, Math.PI * 2);
+          context.fill();
+        }
+
+        context.globalAlpha = 1;
+        context.strokeStyle = bark;
+        context.lineWidth = 7;
+        context.lineCap = "round";
+        context.beginPath();
+        context.moveTo(-hazard.radius, 3);
+        context.bezierCurveTo(-hazard.radius * 1.25, -hazard.radius, -2, -hazard.radius * 0.8, 0, 1);
+        context.bezierCurveTo(3, hazard.radius, hazard.radius * 1.1, hazard.radius * 0.9, hazard.radius, -4);
+        context.stroke();
+
+        context.strokeStyle = active ? "#e79766" : "#b28a55";
+        context.lineWidth = 2;
+        context.beginPath();
+        context.arc(0, -2, hazard.radius * 0.38, 0.2, Math.PI * 1.85);
+        context.moveTo(-hazard.radius * 0.55, -3);
+        context.quadraticCurveTo(-hazard.radius, -hazard.radius * 1.1, -hazard.radius * 1.15, -hazard.radius * 0.7);
+        context.moveTo(hazard.radius * 0.45, 0);
+        context.quadraticCurveTo(hazard.radius * 1.2, hazard.radius * 0.2, hazard.radius * 1.15, hazard.radius * 0.75);
+        context.stroke();
+
+        if (warning || active) {
+          context.strokeStyle = active ? "#ff8861" : "#f3d37e";
+          context.globalAlpha = 0.65 + pulse * 0.3;
+          context.lineWidth = 1.5;
+          context.setLineDash([3, 4]);
+          context.beginPath();
+          context.arc(0, 0, hazard.radius + 9 + pulse * 2, 0, Math.PI * 2);
+          context.stroke();
+          context.setLineDash([]);
+          context.fillStyle = active ? "#ffb06e" : accent;
+          context.font = "bold 12px Trebuchet MS, sans-serif";
+          context.textAlign = "center";
+          context.fillText(active ? "!" : "!", 0, -hazard.radius - 14);
+        }
+        context.restore();
+      });
     }
 
     drawFireflies(level, elapsedTime) {
@@ -1292,7 +1716,7 @@
       this.context = context;
     }
 
-    render(level, levelIndex, vehicle, scene) {
+    render(level, levelIndex, vehicle, scene, receiverProgress, hazards, gameOver) {
       const context = this.context;
       context.save();
       context.fillStyle = "rgba(13, 26, 30, 0.72)";
@@ -1310,7 +1734,7 @@
       context.fillText("W / ↑ THROTTLE     S / ↓ REVERSE", 44, 106);
       context.fillText("A / ←, D / → STEER     MOUSE: AIM DISH", 44, 124);
       context.fillText(
-        `SPACE: ${vehicle.state.reflectorLocked ? "UNLOCK" : "LOCK"} DISH     R: RESTART     1/2: LEVEL`,
+        `SPACE ${vehicle.state.reflectorLocked ? "UNLOCK" : "LOCK"} DISH  R RESTART  1/2 LEVEL  F3 DEBUG`,
         44,
         142,
       );
@@ -1319,10 +1743,53 @@
       context.fillText(`LEVEL ${levelIndex + 1} / ${LEVELS.length}   ·   PRESS 1 OR 2`, 936, 40);
       context.fillStyle = scene.receiverCharged ? "#f4d988" : "#b8cdb5";
       context.fillText(
-        scene.receiverCharged ? "RECEIVER CHARGED" : "BOUNCE BEAM OFF A WALL",
+        scene.receiverCharged ? "VALID REFLECTED BEAM" : "BOUNCE BEAM OFF A WALL",
         936,
         59,
       );
+      const chargedCount = receiverProgress.filter((receiver) => receiver.activated).length;
+      context.fillStyle = "#f3efd8";
+      context.fillText(`NODES ${chargedCount} / ${receiverProgress.length}`, 936, 80);
+      const hazardStatus = hazards.some((hazard) => hazard.state === "active")
+        ? "BRANCH KNOT ACTIVE"
+        : hazards.some((hazard) => hazard.state === "warning")
+          ? "BRANCH KNOT WARNING"
+          : "";
+      context.fillStyle = hazardStatus.includes("ACTIVE") ? "#ff9c77" : "#f1d991";
+      context.fillText(hazardStatus, 936, 101);
+      if (state.debugCollisions) {
+        context.fillStyle = "#ff8be6";
+        context.fillText("COLLISION DEBUG", 936, 122);
+      }
+      context.restore();
+
+      if (gameOver) {
+        this.drawFailureOverlay();
+      }
+    }
+
+    drawFailureOverlay() {
+      const context = this.context;
+      context.save();
+      context.fillStyle = "rgba(10, 19, 23, 0.78)";
+      context.fillRect(0, 0, WIDTH, HEIGHT);
+      context.fillStyle = "#241f1c";
+      context.strokeStyle = "#d1845c";
+      context.lineWidth = 2;
+      context.beginPath();
+      context.roundRect(258, 220, 444, 158, 18);
+      context.fill();
+      context.stroke();
+      context.fillStyle = "#f3d9b2";
+      context.textAlign = "center";
+      context.font = "600 28px Trebuchet MS, sans-serif";
+      context.fillText("THE CANOPY CAUGHT YOU", WIDTH / 2, 272);
+      context.fillStyle = "#c9c4aa";
+      context.font = "16px Trebuchet MS, sans-serif";
+      context.fillText("An active branch knot tangled the solar cart.", WIDTH / 2, 308);
+      context.fillStyle = "#f3d982";
+      context.font = "600 14px Trebuchet MS, sans-serif";
+      context.fillText("PRESS R TO RESTART", WIDTH / 2, 346);
       context.restore();
     }
   }
@@ -1336,8 +1803,11 @@
       this.vehicle = new Vehicle(state.vehicle);
       this.collision = new Collision();
       this.physics = new Physics(this.collision);
-      this.optics = new Optics();
+      this.optics = new Optics(this.collision);
       this.levelManager = new LevelManager();
+      this.receiverManager = new ReceiverManager();
+      this.hazardManager = new HazardManager(LEVELS);
+      this.hazards = [];
       this.renderer = new Renderer(this.context);
       this.hud = new HUD(this.context);
       this.lastFrameTime = 0;
@@ -1371,6 +1841,12 @@
         this.restart();
         return;
       }
+      if (state.gameOver) {
+        return;
+      }
+      if (pressed.has("F3")) {
+        state.debugCollisions = !state.debugCollisions;
+      }
       if (pressed.has("Space")) {
         state.vehicle.reflectorLocked = !state.vehicle.reflectorLocked;
         if (state.vehicle.reflectorLocked) {
@@ -1382,12 +1858,46 @@
 
       this.vehicle.aimAt(this.input.pointerPosition);
       this.physics.update(state.player, deltaTime);
-      this.physics.updateVehicle(this.vehicle, this.input, deltaTime);
+      this.hazards = this.hazardManager.update(state.currentLevel, deltaTime);
+      const hazards = this.hazards;
+      const hazardColliders = hazards
+        .filter((hazard) => hazard.state === "active")
+        .map((hazard) => ({
+          type: "circle",
+          x: hazard.x,
+          y: hazard.y,
+          radius: hazard.currentRadius,
+          category: "hazard",
+          id: hazard.id,
+        }));
+      const impact = this.physics.updateVehicle(
+        this.vehicle,
+        this.input,
+        deltaTime,
+        [...SOLID_COLLIDERS, ...hazardColliders],
+      );
+      if (impact && impact.category === "hazard") {
+        state.gameOver = true;
+        return;
+      }
+
+      const opticalScene = this.optics.getScene(this.levelManager.currentLevel, this.vehicle);
+      this.receiverManager.update(
+        state.currentLevel,
+        this.levelManager.currentLevel.receivers,
+        opticalScene,
+        deltaTime,
+      );
     }
 
     restart() {
       state.elapsedTime = 0;
       state.currentLevel = 0;
+      state.gameOver = false;
+      state.debugCollisions = false;
+      this.receiverManager.reset();
+      this.hazardManager.reset();
+      this.hazards = [];
       Object.assign(state.player, {
         x: 220,
         y: 438,
@@ -1419,8 +1929,47 @@
     render() {
       const level = this.levelManager.currentLevel;
       const opticalScene = this.optics.getScene(level, this.vehicle);
-      this.renderer.render(level, state.player, this.vehicle, opticalScene, state.elapsedTime);
-      this.hud.render(level, state.currentLevel, this.vehicle, opticalScene);
+      const hazards = this.hazards;
+      const colliders = [
+        ...SOLID_COLLIDERS,
+        ...hazards
+          .filter((hazard) => hazard.state === "active")
+          .map((hazard) => ({
+            type: "circle",
+            x: hazard.x,
+            y: hazard.y,
+            radius: hazard.currentRadius,
+            category: "hazard",
+            id: hazard.id,
+          })),
+      ];
+      const debugData = state.debugCollisions
+        ? {
+            vehicleBounds: this.collision.getVehicleBounds(this.vehicle),
+            colliders,
+            hazards,
+          }
+        : null;
+      const receiverProgress = state.receiverProgress[state.currentLevel];
+      this.renderer.render(
+        level,
+        state.player,
+        this.vehicle,
+        opticalScene,
+        state.elapsedTime,
+        receiverProgress,
+        hazards,
+        debugData,
+      );
+      this.hud.render(
+        level,
+        state.currentLevel,
+        this.vehicle,
+        opticalScene,
+        receiverProgress,
+        hazards,
+        state.gameOver,
+      );
     }
   }
 
