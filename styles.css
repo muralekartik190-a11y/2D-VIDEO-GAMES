@@ -58,6 +58,8 @@ canvas {
   height: auto;
   aspect-ratio: 8 / 5;
   overflow: hidden;
+  cursor: crosshair;
+  touch-action: none;
   border: 1px solid rgb(216 223 174 / 30%);
   border-radius: 12px;
   background: #172a2c;

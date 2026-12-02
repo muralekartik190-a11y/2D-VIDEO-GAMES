@@ -43,25 +43,60 @@
       velocityY: 0,
     },
     vehicle: {
-      position: { x: 622, y: 449 },
+      position: { x: 540, y: 449 },
       velocity: { x: 0, y: 0 },
       acceleration: { x: 0, y: 0 },
+      throttleInput: 0,
+      steeringInput: 0,
       rotation: 0,
       wheelRotation: 0,
+      suspensionOffset: 0,
+      suspensionVelocity: 0,
+      movementBob: 0,
       reflectorRotation: 0.22,
       targetReflectorRotation: 0.22,
+      reflectorLocked: false,
       reflectorPivot: { x: 13, y: -31 },
     },
   };
 
+  const GAMEPLAY_KEYS = new Set([
+    "ArrowUp",
+    "ArrowDown",
+    "ArrowLeft",
+    "ArrowRight",
+    "KeyW",
+    "KeyA",
+    "KeyS",
+    "KeyD",
+    "KeyR",
+    "Space",
+    "Digit1",
+    "Digit2",
+  ]);
+  const TERRACE_BOUNDS = { left: 38, right: 922 };
+  const SOLID_OBSTACLES = [
+    { x: 347, y: 459, width: 34, height: 17 },
+    { x: 823, y: 456, width: 36, height: 18 },
+  ];
+  const MAX_VEHICLE_SPEED = 148;
+
   class Input {
-    constructor() {
+    constructor(canvas) {
       this.pressed = new Set();
       this.held = new Set();
+      this.pointerPosition = null;
       this.onKeyDown = this.onKeyDown.bind(this);
       this.onKeyUp = this.onKeyUp.bind(this);
       window.addEventListener("keydown", this.onKeyDown);
       window.addEventListener("keyup", this.onKeyUp);
+      canvas.addEventListener("pointermove", (event) => {
+        const bounds = canvas.getBoundingClientRect();
+        this.pointerPosition = {
+          x: ((event.clientX - bounds.left) / bounds.width) * WIDTH,
+          y: ((event.clientY - bounds.top) / bounds.height) * HEIGHT,
+        };
+      });
       window.addEventListener("blur", () => {
         this.pressed.clear();
         this.held.clear();
@@ -69,12 +104,14 @@
     }
 
     onKeyDown(event) {
-      if (event.code === "Digit1" || event.code === "Digit2" || event.code.startsWith("Arrow")) {
-        event.preventDefault();
-        if (!this.held.has(event.code)) {
-          this.pressed.add(event.code);
-          this.held.add(event.code);
-        }
+      if (!GAMEPLAY_KEYS.has(event.code)) {
+        return;
+      }
+
+      event.preventDefault();
+      if (!this.held.has(event.code)) {
+        this.pressed.add(event.code);
+        this.held.add(event.code);
       }
     }
 
@@ -117,44 +154,89 @@
       const { position, rotation, reflectorPivot } = this.state;
       const cos = Math.cos(rotation);
       const sin = Math.sin(rotation);
+      const bodyY = position.y + this.state.suspensionOffset + this.state.movementBob;
       return {
         x: position.x + reflectorPivot.x * cos - reflectorPivot.y * sin,
-        y: position.y + reflectorPivot.x * sin + reflectorPivot.y * cos,
+        y: bodyY + reflectorPivot.x * sin + reflectorPivot.y * cos,
       };
+    }
+
+    aimAt(pointerPosition) {
+      if (this.state.reflectorLocked || !pointerPosition) {
+        return;
+      }
+
+      const pivot = this.getPivotPosition();
+      const pointerAngle = Math.atan2(pointerPosition.y - pivot.y, pointerPosition.x - pivot.x);
+      const rawTargetAngle = pointerAngle + Math.PI / 2 - this.state.rotation;
+      const targetAngle = Math.atan2(Math.sin(rawTargetAngle), Math.cos(rawTargetAngle));
+      this.state.targetReflectorRotation = Math.max(-0.8, Math.min(0.8, targetAngle));
     }
   }
 
   class Physics {
+    constructor(collision) {
+      this.collision = collision;
+    }
+
     update(player, deltaTime) {
       player.x += player.velocityX * deltaTime;
       player.y += player.velocityY * deltaTime;
     }
 
     updateVehicle(vehicle, input, deltaTime) {
-      const { position, velocity, acceleration } = vehicle.state;
-      const drive = Number(input.isDown("ArrowRight")) - Number(input.isDown("ArrowLeft"));
-      const aim = Number(input.isDown("ArrowDown")) - Number(input.isDown("ArrowUp"));
+      const fixedStep = 1 / 120;
+      const stepCount = Math.max(1, Math.ceil(deltaTime / fixedStep));
+      const stepDuration = deltaTime / stepCount;
+      const throttle =
+        Number(input.isDown("KeyW") || input.isDown("ArrowUp")) -
+        Number(input.isDown("KeyS") || input.isDown("ArrowDown"));
+      const steering =
+        Number(input.isDown("KeyD") || input.isDown("ArrowRight")) -
+        Number(input.isDown("KeyA") || input.isDown("ArrowLeft"));
 
-      acceleration.x = drive * 390;
+      for (let step = 0; step < stepCount; step += 1) {
+        this.stepVehicle(vehicle, throttle, steering, stepDuration);
+      }
+    }
+
+    stepVehicle(vehicle, throttle, steering, deltaTime) {
+      const model = vehicle.state;
+      const { position, velocity, acceleration } = model;
+      model.throttleInput += (throttle - model.throttleInput) * Math.min(1, deltaTime * 9);
+      model.steeringInput += (steering - model.steeringInput) * Math.min(1, deltaTime * 11);
+
+      acceleration.x = model.throttleInput * 420;
       acceleration.y = 0;
       velocity.x += acceleration.x * deltaTime;
-      velocity.x *= Math.exp(-2.1 * deltaTime);
-      velocity.x = Math.max(-132, Math.min(132, velocity.x));
+      velocity.x *= Math.exp(-2.4 * deltaTime);
+      velocity.x = Math.max(-MAX_VEHICLE_SPEED, Math.min(MAX_VEHICLE_SPEED, velocity.x));
       velocity.y += acceleration.y * deltaTime;
-      position.x = Math.max(100, Math.min(WIDTH - 100, position.x + velocity.x * deltaTime));
+
+      const targetRotation = model.steeringInput * 0.16;
+      model.rotation += (targetRotation - model.rotation) * Math.min(1, deltaTime * 7);
+
+      const previousX = position.x;
+      position.x += velocity.x * deltaTime;
+      const impactSpeed = this.collision.resolveVehicleMotion(vehicle, previousX, SOLID_OBSTACLES);
+      if (impactSpeed > 12) {
+        model.suspensionVelocity += Math.min(impactSpeed * 0.035, 4);
+      }
+
       position.y += velocity.y * deltaTime;
+      model.wheelRotation += (velocity.x / 14) * deltaTime;
+      model.movementBob = Math.sin(model.wheelRotation * 2) * Math.min(Math.abs(velocity.x) / MAX_VEHICLE_SPEED, 1) * 0.55;
 
-      const targetRotation = Math.max(-0.1, Math.min(0.1, -acceleration.x * 0.00016 - velocity.x * 0.00045));
-      vehicle.state.rotation += (targetRotation - vehicle.state.rotation) * Math.min(1, deltaTime * 7);
-      vehicle.state.wheelRotation += (velocity.x / 14) * deltaTime;
+      const suspensionTarget =
+        -Math.min(Math.abs(acceleration.x) * 0.0015, 0.65) -
+        Math.min(Math.abs(velocity.x) * 0.002, 0.3);
+      const suspensionAcceleration =
+        (suspensionTarget - model.suspensionOffset) * 62 - model.suspensionVelocity * 13;
+      model.suspensionVelocity += suspensionAcceleration * deltaTime;
+      model.suspensionOffset += model.suspensionVelocity * deltaTime;
 
-      vehicle.state.targetReflectorRotation = Math.max(
-        -0.8,
-        Math.min(0.8, vehicle.state.targetReflectorRotation + aim * deltaTime * 1.15),
-      );
-      vehicle.state.reflectorRotation +=
-        (vehicle.state.targetReflectorRotation - vehicle.state.reflectorRotation) *
-        Math.min(1, deltaTime * 8);
+      model.reflectorRotation +=
+        (model.targetReflectorRotation - model.reflectorRotation) * Math.min(1, deltaTime * 8);
     }
   }
 
@@ -192,6 +274,83 @@
         first.y < second.y + second.height &&
         first.y + first.height > second.y
       );
+    }
+
+    getVehicleBounds(vehicle, position = vehicle.state.position) {
+      const { rotation } = vehicle.state;
+      const cos = Math.cos(rotation);
+      const sin = Math.sin(rotation);
+      const corners = [
+        { x: -62, y: -17 },
+        { x: 62, y: -17 },
+        { x: -62, y: 32 },
+        { x: 62, y: 32 },
+      ];
+      const worldCorners = corners.map((corner) => ({
+        x: position.x + corner.x * cos - corner.y * sin,
+        y: position.y + corner.x * sin + corner.y * cos,
+      }));
+      const xs = worldCorners.map((corner) => corner.x);
+      const ys = worldCorners.map((corner) => corner.y);
+      const left = Math.min(...xs);
+      const right = Math.max(...xs);
+      const top = Math.min(...ys);
+      const bottom = Math.max(...ys);
+      return { x: left, y: top, width: right - left, height: bottom - top };
+    }
+
+    resolveVehicleMotion(vehicle, previousX, obstacles) {
+      const model = vehicle.state;
+      const previousBounds = this.getVehicleBounds(vehicle, { ...model.position, x: previousX });
+      let bounds = this.getVehicleBounds(vehicle);
+      const direction = Math.sign(model.position.x - previousX);
+      let impactSpeed = 0;
+
+      if (direction !== 0) {
+        for (const obstacle of obstacles) {
+          const overlapsVertically =
+            Math.max(previousBounds.y + previousBounds.height, bounds.y + bounds.height) > obstacle.y &&
+            Math.min(previousBounds.y, bounds.y) < obstacle.y + obstacle.height;
+          if (!overlapsVertically) {
+            continue;
+          }
+
+          const crossedObstacle =
+            (direction > 0 &&
+              previousBounds.x + previousBounds.width <= obstacle.x &&
+              bounds.x + bounds.width >= obstacle.x) ||
+            (direction < 0 &&
+              previousBounds.x >= obstacle.x + obstacle.width &&
+              bounds.x <= obstacle.x + obstacle.width);
+          if (crossedObstacle) {
+            impactSpeed = Math.abs(model.velocity.x);
+            if (direction > 0) {
+              model.position.x += obstacle.x - (bounds.x + bounds.width);
+            } else {
+              model.position.x += obstacle.x + obstacle.width - bounds.x;
+            }
+            model.velocity.x = 0;
+            bounds = this.getVehicleBounds(vehicle);
+            break;
+          }
+        }
+      }
+
+      if (bounds.x < TERRACE_BOUNDS.left) {
+        model.position.x += TERRACE_BOUNDS.left - bounds.x;
+        if (model.velocity.x < 0) {
+          impactSpeed = Math.max(impactSpeed, Math.abs(model.velocity.x));
+          model.velocity.x = 0;
+        }
+      } else if (bounds.x + bounds.width > TERRACE_BOUNDS.right) {
+        model.position.x -= bounds.x + bounds.width - TERRACE_BOUNDS.right;
+        if (model.velocity.x > 0) {
+          impactSpeed = Math.max(impactSpeed, Math.abs(model.velocity.x));
+          model.velocity.x = 0;
+        }
+      }
+
+      return impactSpeed;
     }
   }
 
@@ -577,7 +736,7 @@
       const context = this.context;
       const model = vehicle.state;
       context.save();
-      context.translate(model.position.x, model.position.y);
+      context.translate(model.position.x, model.position.y + model.suspensionOffset + model.movementBob);
       context.rotate(model.rotation);
 
       context.fillStyle = "rgba(10, 19, 17, 0.28)";
@@ -763,12 +922,12 @@
       this.context = context;
     }
 
-    render(level, levelIndex) {
+    render(level, levelIndex, vehicle) {
       const context = this.context;
       context.save();
       context.fillStyle = "rgba(13, 26, 30, 0.72)";
       context.beginPath();
-      context.roundRect(24, 22, 356, 116, 14);
+      context.roundRect(24, 22, 374, 143, 14);
       context.fill();
       context.fillStyle = "#f3efd8";
       context.font = "600 21px Trebuchet MS, sans-serif";
@@ -777,8 +936,14 @@
       context.font = "14px Trebuchet MS, sans-serif";
       context.fillText(level.subtitle, 44, 83);
       context.fillStyle = "#e2dba9";
-      context.font = "12px Trebuchet MS, sans-serif";
-      context.fillText("← / → DRIVE     ↑ / ↓ AIM REFLECTOR", 44, 111);
+      context.font = "11px Trebuchet MS, sans-serif";
+      context.fillText("W / ↑ THROTTLE     S / ↓ REVERSE", 44, 106);
+      context.fillText("A / ←, D / → STEER     MOUSE: AIM DISH", 44, 124);
+      context.fillText(
+        `SPACE: ${vehicle.state.reflectorLocked ? "UNLOCK" : "LOCK"} DISH     R: RESTART     1/2: LEVEL`,
+        44,
+        142,
+      );
       context.fillStyle = "#e2dba9";
       context.textAlign = "right";
       context.fillText(`LEVEL ${levelIndex + 1} / ${LEVELS.length}   ·   PRESS 1 OR 2`, 936, 40);
@@ -790,13 +955,13 @@
     constructor(canvas) {
       this.canvas = canvas;
       this.context = canvas.getContext("2d");
-      this.input = new Input();
+      this.input = new Input(canvas);
       this.player = new Player(state.player);
       this.vehicle = new Vehicle(state.vehicle);
-      this.physics = new Physics();
+      this.collision = new Collision();
+      this.physics = new Physics(this.collision);
       this.optics = new Optics();
       this.levelManager = new LevelManager();
-      this.collision = new Collision();
       this.renderer = new Renderer(this.context, this.optics);
       this.hud = new HUD(this.context);
       this.lastFrameTime = 0;
@@ -826,17 +991,59 @@
 
     update(deltaTime) {
       const pressed = this.input.consumePressed();
+      if (pressed.has("KeyR")) {
+        this.restart();
+        return;
+      }
+      if (pressed.has("Space")) {
+        state.vehicle.reflectorLocked = !state.vehicle.reflectorLocked;
+        if (state.vehicle.reflectorLocked) {
+          state.vehicle.targetReflectorRotation = state.vehicle.reflectorRotation;
+        }
+      }
       if (pressed.has("Digit1")) this.levelManager.selectLevel(0);
       if (pressed.has("Digit2")) this.levelManager.selectLevel(1);
 
+      this.vehicle.aimAt(this.input.pointerPosition);
       this.physics.update(state.player, deltaTime);
       this.physics.updateVehicle(this.vehicle, this.input, deltaTime);
+    }
+
+    restart() {
+      state.elapsedTime = 0;
+      state.currentLevel = 0;
+      Object.assign(state.player, {
+        x: 220,
+        y: 438,
+        width: 46,
+        height: 48,
+        velocityX: 0,
+        velocityY: 0,
+      });
+      Object.assign(state.vehicle, {
+        position: { x: 540, y: 449 },
+        velocity: { x: 0, y: 0 },
+        acceleration: { x: 0, y: 0 },
+        throttleInput: 0,
+        steeringInput: 0,
+        rotation: 0,
+        wheelRotation: 0,
+        suspensionOffset: 0,
+        suspensionVelocity: 0,
+        movementBob: 0,
+        reflectorRotation: 0.22,
+        targetReflectorRotation: 0.22,
+        reflectorLocked: false,
+        reflectorPivot: { x: 13, y: -31 },
+      });
+      this.input.pointerPosition = null;
+      this.lastFrameTime = 0;
     }
 
     render() {
       const level = this.levelManager.currentLevel;
       this.renderer.render(level, state.player, this.vehicle, state.elapsedTime);
-      this.hud.render(level, state.currentLevel);
+      this.hud.render(level, state.currentLevel, this.vehicle);
     }
   }
 
