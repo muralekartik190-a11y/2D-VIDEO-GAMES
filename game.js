@@ -5,6 +5,51 @@
   const HEIGHT = 600;
   const REFLECTOR_RADIUS = 41;
   const REFLECTOR_DEPTH = 31;
+  const SAVE_KEY = "canopy-pruning-catoptric-v1";
+
+  function loadSavedProgress() {
+    try {
+      const saved = window.localStorage.getItem(SAVE_KEY);
+      if (!saved) {
+        return { unlockedLevel: 0, bestTimes: [null, null], muted: false, audioVolume: 0.72 };
+      }
+
+      const parsed = JSON.parse(saved);
+      return {
+        unlockedLevel: Number.isInteger(parsed.unlockedLevel)
+          ? Math.max(0, Math.min(LEVELS.length - 1, parsed.unlockedLevel))
+          : 0,
+        bestTimes: LEVELS.map((_, index) =>
+          Number.isFinite(parsed.bestTimes && parsed.bestTimes[index])
+            ? Math.max(0, parsed.bestTimes[index])
+            : null,
+        ),
+        muted: typeof parsed.muted === "boolean" ? parsed.muted : false,
+        audioVolume: Number.isFinite(parsed.audioVolume)
+          ? Math.max(0, Math.min(1, parsed.audioVolume))
+          : 0.72,
+      };
+    } catch (error) {
+      console.warn("Could not read saved game progress; starting with defaults.", error);
+      return { unlockedLevel: 0, bestTimes: [null, null], muted: false, audioVolume: 0.72 };
+    }
+  }
+
+  function saveProgress() {
+    try {
+      window.localStorage.setItem(
+        SAVE_KEY,
+        JSON.stringify({
+          unlockedLevel: state.unlockedLevel,
+          bestTimes: state.bestTimes,
+          muted: state.muted,
+          audioVolume: state.audioVolume,
+        }),
+      );
+    } catch (error) {
+      console.warn("Could not save game progress.", error);
+    }
+  }
 
   const LEVELS = [
     {
@@ -77,15 +122,61 @@
     },
   ];
 
+  const BONSAI_TREES = [
+    { x: 181, y: 359, scale: 0.83, lean: -1 },
+    { x: 790, y: 351, scale: 0.98, lean: 1 },
+    { x: 504, y: 411, scale: 0.63, lean: -1 },
+  ];
+  const BONSAI_PADS = [
+    { x: -47, y: -76, rx: 34, ry: 16 },
+    { x: 37, y: -90, rx: 33, ry: 15 },
+    { x: 9, y: -104, rx: 30, ry: 14 },
+    { x: -12, y: -56, rx: 28, ry: 12 },
+  ];
+  const GARDEN_STONES = [
+    { x: 322, y: 470, rx: 25, ry: 10 },
+    { x: 364, y: 467, rx: 17, ry: 8 },
+    { x: 666, y: 470, rx: 28, ry: 11 },
+    { x: 714, y: 468, rx: 17, ry: 8 },
+    { x: 127, y: 465, rx: 14, ry: 7 },
+    { x: 841, y: 464, rx: 18, ry: 8 },
+  ];
+  const GARDEN_PLANTS = [
+    { x: 75, y: 468 }, { x: 294, y: 468 }, { x: 392, y: 398 },
+    { x: 610, y: 398 }, { x: 729, y: 468 }, { x: 886, y: 468 },
+    { x: 102, y: 346 }, { x: 310, y: 346 }, { x: 891, y: 338 },
+  ];
+  const CONTROL_INSTRUCTIONS = [
+    ["W / ↑   or   S / ↓", "Drive the solar cart forward and back."],
+    ["A / ←   and   D / →", "Steer gently; the cart stays on its terrace."],
+    ["Mouse", "Aim the independent parabolic reflector."],
+    ["Space", "Lock or unlock the current reflector angle."],
+    ["P / Escape", "Pause the garden; resume when you are ready."],
+    ["R", "Restart the current terrace."],
+    ["M", "Mute or restore the garden's generated sounds."],
+    ["F3", "Show collision boundaries for debugging."],
+  ];
+
+  const savedProgress = loadSavedProgress();
   const state = {
     running: false,
+    gameState: "MENU",
+    menuPanel: "main",
+    selectedLevel: 0,
+    transitionAlpha: 1,
+    pausedByVisibility: false,
+    collisionFlash: 0,
+    collisionFlashX: 0,
     elapsedTime: 0,
     levelTime: 0,
     deltaTime: 0,
     currentLevel: 0,
     gameOver: false,
     outcome: "playing",
-    muted: false,
+    unlockedLevel: savedProgress.unlockedLevel,
+    bestTimes: savedProgress.bestTimes,
+    muted: savedProgress.muted,
+    audioVolume: savedProgress.audioVolume,
     debugCollisions: false,
     receiverProgress: LEVELS.map((level) =>
       level.receivers.map((receiver) => ({
@@ -136,6 +227,9 @@
     "Digit2",
     "F3",
     "KeyM",
+    "Enter",
+    "Escape",
+    "KeyP",
   ]);
   const TERRACE_BOUNDS = { left: 38, right: 922 };
   const SOLID_COLLIDERS = [
@@ -148,15 +242,20 @@
   class Input {
     constructor(canvas) {
       this.pressed = new Set();
+      this.sparePressed = new Set();
       this.held = new Set();
       this.pointerPosition = null;
+      this.clickPosition = null;
       this.updatePointerPosition = this.updatePointerPosition.bind(this);
       this.onKeyDown = this.onKeyDown.bind(this);
       this.onKeyUp = this.onKeyUp.bind(this);
       window.addEventListener("keydown", this.onKeyDown);
       window.addEventListener("keyup", this.onKeyUp);
       canvas.addEventListener("pointermove", this.updatePointerPosition);
-      canvas.addEventListener("pointerdown", this.updatePointerPosition);
+      canvas.addEventListener("pointerdown", (event) => {
+        this.updatePointerPosition(event);
+        this.clickPosition = this.pointerPosition;
+      });
       window.addEventListener("blur", () => {
         this.pressed.clear();
         this.held.clear();
@@ -181,8 +280,16 @@
 
     consumePressed() {
       const pressed = this.pressed;
-      this.pressed = new Set();
+      this.pressed = this.sparePressed;
+      this.pressed.clear();
+      this.sparePressed = pressed;
       return pressed;
+    }
+
+    consumeClick() {
+      const position = this.clickPosition;
+      this.clickPosition = null;
+      return position;
     }
 
     isDown(code) {
@@ -205,6 +312,7 @@
       this.engineOscillator = null;
       this.engineGain = null;
       this.muted = false;
+      this.volume = 0.72;
     }
 
     ensureContext() {
@@ -217,7 +325,7 @@
       }
       this.context = new AudioContextClass();
       this.masterGain = this.context.createGain();
-      this.masterGain.gain.value = this.muted ? 0 : 0.72;
+      this.masterGain.gain.value = this.muted ? 0 : this.volume;
       this.masterGain.connect(this.context.destination);
       return this.context;
     }
@@ -294,7 +402,19 @@
       this.muted = muted;
       const context = this.ensureContext();
       if (context && this.masterGain) {
-        this.masterGain.gain.setTargetAtTime(muted ? 0 : 0.72, context.currentTime, 0.03);
+        this.masterGain.gain.setTargetAtTime(muted ? 0 : this.volume, context.currentTime, 0.03);
+      }
+    }
+
+    setVolume(volume) {
+      this.volume = Math.max(0, Math.min(1, volume));
+      const context = this.context;
+      if (context && this.masterGain) {
+        this.masterGain.gain.setTargetAtTime(
+          this.muted ? 0 : this.volume,
+          context.currentTime,
+          0.03,
+        );
       }
     }
   }
@@ -441,16 +561,22 @@
   class Optics {
     constructor(collision) {
       this.collision = collision;
+      this.levelSurfaces = new WeakMap();
     }
 
     getScene(level, vehicle) {
       const source = level.sun;
-      const surfaces = [
-        vehicle.getReflectorSurface(),
-        ...level.bumperWalls,
-        ...level.beamBlockers,
-        ...(level.extraReflectors ?? []),
-      ];
+      let surfaces = this.levelSurfaces.get(level);
+      if (!surfaces) {
+        surfaces = [
+          null,
+          ...level.bumperWalls,
+          ...level.beamBlockers,
+          ...(level.extraReflectors ?? []),
+        ];
+        this.levelSurfaces.set(level, surfaces);
+      }
+      surfaces[0] = vehicle.getReflectorSurface();
       const vertex = vehicle.getReflectorPoint(0, REFLECTOR_DEPTH);
       const incoming = this.normalize(this.subtract(vertex, source));
       const trace = this.traceMultipleReflections(source, incoming, surfaces, 6, level.receivers);
@@ -719,7 +845,13 @@
     constructor(levels) {
       this.levelTimes = levels.map(() => 0);
       this.runtime = levels.map((level) =>
-        level.hazards.map(() => ({ state: "inactive", growth: 0.45, warningProgress: 0 })),
+        level.hazards.map((hazard) => ({
+          ...hazard,
+          state: "inactive",
+          growth: 0.45,
+          warningProgress: 0,
+          currentRadius: hazard.radius * 0.45,
+        })),
       );
     }
 
@@ -728,7 +860,9 @@
       this.levelTimes[levelIndex] += deltaTime;
       const elapsedTime = this.levelTimes[levelIndex];
 
-      return level.hazards.map((hazard, index) => {
+      const runtimeHazards = this.runtime[levelIndex];
+      for (let index = 0; index < level.hazards.length; index += 1) {
+        const hazard = level.hazards[index];
         const cycle = (elapsedTime + hazard.phaseOffset) % hazard.period;
         const warningStart = hazard.period - hazard.warningDuration;
         const status =
@@ -739,7 +873,7 @@
               : "inactive";
         const warningProgress =
           status === "warning" ? (cycle - warningStart) / hazard.warningDuration : 0;
-        const runtime = this.runtime[levelIndex][index];
+        const runtime = runtimeHazards[index];
         const targetGrowth =
           status === "active"
             ? 1.08 + Math.sin(elapsedTime * 8 + index) * 0.07
@@ -749,15 +883,9 @@
         runtime.state = status;
         runtime.warningProgress = warningProgress;
         runtime.growth += (targetGrowth - runtime.growth) * Math.min(1, deltaTime * 4);
-
-        return {
-          ...hazard,
-          state: runtime.state,
-          growth: runtime.growth,
-          warningProgress: runtime.warningProgress,
-          currentRadius: hazard.radius * runtime.growth,
-        };
-      });
+        runtime.currentRadius = hazard.radius * runtime.growth;
+      }
+      return runtimeHazards;
     }
 
     reset() {
@@ -782,28 +910,44 @@
   }
 
   class ReceiverManager {
-    update(levelIndex, receivers, opticalScene, deltaTime) {
-      const hitNodes = new Set(
-        opticalScene.receiverHits
-          .filter((hit) => hit.bumperBounces > 0)
-          .map((hit) => hit.id),
-      );
-      const progress = state.receiverProgress[levelIndex];
+    constructor() {
+      this.activatedThisFrame = false;
+      this.chargeableHit = false;
+    }
 
-      progress.forEach((node) => {
-        if (node.activated || !hitNodes.has(node.id)) {
-          return;
+    update(levelIndex, receivers, opticalScene, deltaTime) {
+      const progress = state.receiverProgress[levelIndex];
+      this.activatedThisFrame = false;
+      this.chargeableHit = false;
+
+      for (let index = 0; index < progress.length; index += 1) {
+        const node = progress[index];
+        if (node.activated) {
+          continue;
         }
-        const receiver = receivers.find((candidate) => candidate.id === node.id);
-        if (!receiver) {
+        let isHit = false;
+        for (let hitIndex = 0; hitIndex < opticalScene.receiverHits.length; hitIndex += 1) {
+          const hit = opticalScene.receiverHits[hitIndex];
+          if (hit.id === node.id && hit.bumperBounces > 0) {
+            isHit = true;
+            break;
+          }
+        }
+        if (!isHit) {
+          continue;
+        }
+        const receiver = receivers[index];
+        if (!receiver || receiver.id !== node.id) {
           throw new Error(`Receiver progress references unknown receiver "${node.id}".`);
         }
+        this.chargeableHit = true;
         node.charge = Math.min(100, node.charge + receiver.chargeRate * deltaTime);
         node.activated = node.charge >= 100;
         if (node.activated) {
           node.activatedAt = state.elapsedTime;
+          this.activatedThisFrame = true;
         }
-      });
+      }
     }
 
     reset() {
@@ -1006,7 +1150,18 @@
       this.context = context;
     }
 
-    render(level, player, vehicle, scene, elapsedTime, receiverProgress, hazards, debugData) {
+    render(
+      level,
+      player,
+      vehicle,
+      scene,
+      elapsedTime,
+      receiverProgress,
+      hazards,
+      collisionFlash,
+      collisionFlashX,
+      debugData,
+    ) {
       const context = this.context;
       const sky = context.createLinearGradient(0, 0, 0, HEIGHT);
       sky.addColorStop(0, level.sky[0]);
@@ -1021,22 +1176,40 @@
       this.drawSunParticles(scene.source, level.accent, elapsedTime);
       this.drawDistantGarden(level, elapsedTime);
       this.drawTerraces(level);
-      this.drawBonsai(level, { x: 181, y: 359, scale: 0.83, lean: -1 });
-      this.drawBonsai(level, { x: 790, y: 351, scale: 0.98, lean: 1 });
-      this.drawBonsai(level, { x: 504, y: 411, scale: 0.63, lean: -1 });
+      this.drawBonsai(level, BONSAI_TREES[0], elapsedTime);
+      this.drawBonsai(level, BONSAI_TREES[1], elapsedTime);
+      this.drawBonsai(level, BONSAI_TREES[2], elapsedTime);
       this.drawGardenDetails(level, elapsedTime);
       this.drawBranchKnots(hazards, elapsedTime, level.accent);
       this.drawBumperWalls(level, elapsedTime, level.accent);
       this.drawBeamBlockers(level);
-      this.drawBeam(scene);
+      this.drawBeam(scene, elapsedTime);
       this.drawWallImpacts(scene, elapsedTime, level.accent);
       this.drawReceivers(level.receivers, receiverProgress, scene, elapsedTime, level.accent);
-      this.drawVehicle(vehicle, level);
+      this.drawVehicle(vehicle, level, elapsedTime);
+      this.drawCollisionFlash(vehicle.state.position.y, collisionFlash, collisionFlashX, level.accent);
       this.drawPlayer(player);
       this.drawFireflies(level, elapsedTime);
       if (debugData) {
         this.drawCollisionDebug(debugData, level);
       }
+    }
+
+    drawCollisionFlash(y, intensity, x, accent) {
+      if (intensity <= 0.01) {
+        return;
+      }
+      const context = this.context;
+      context.save();
+      context.globalAlpha = intensity * 0.8;
+      context.strokeStyle = "#fff0c1";
+      context.shadowColor = accent;
+      context.shadowBlur = 12;
+      context.lineWidth = 2;
+      context.beginPath();
+      context.arc(x, y, 13 + (1 - intensity) * 16, 0, Math.PI * 2);
+      context.stroke();
+      context.restore();
     }
 
     drawAtmosphere(level, elapsedTime) {
@@ -1252,7 +1425,7 @@
       });
     }
 
-    drawBeam(scene) {
+    drawBeam(scene, elapsedTime) {
       const context = this.context;
       context.save();
       context.beginPath();
@@ -1260,7 +1433,7 @@
       context.clip();
       context.lineCap = "round";
 
-      scene.segments.forEach((segment) => {
+      scene.segments.forEach((segment, index) => {
         const hasBounced = segment.bumperBounces > 0;
         context.beginPath();
         context.moveTo(segment.start.x, segment.start.y);
@@ -1277,6 +1450,17 @@
         context.strokeStyle = "#fff4c4";
         context.lineWidth = 0.8;
         context.stroke();
+
+        const progress = (elapsedTime * 0.32 + index * 0.37) % 1;
+        const particleX = segment.start.x + (segment.end.x - segment.start.x) * progress;
+        const particleY = segment.start.y + (segment.end.y - segment.start.y) * progress;
+        context.globalAlpha = 0.62;
+        context.fillStyle = "#fff8d7";
+        context.shadowColor = scene.beamColor;
+        context.shadowBlur = 12;
+        context.beginPath();
+        context.arc(particleX, particleY, hasBounced ? 2 : 1.4, 0, Math.PI * 2);
+        context.fill();
       });
       context.restore();
     }
@@ -1495,7 +1679,7 @@
       }
     }
 
-    drawBonsai(level, tree) {
+    drawBonsai(level, tree, elapsedTime) {
       const context = this.context;
       context.save();
       context.translate(tree.x, tree.y);
@@ -1525,13 +1709,11 @@
       context.bezierCurveTo(-2, -80, 8, -91, 13, -101);
       context.stroke();
 
-      const pads = [
-        { x: -47, y: -76, rx: 34, ry: 16 },
-        { x: 37, y: -90, rx: 33, ry: 15 },
-        { x: 9, y: -104, rx: 30, ry: 14 },
-        { x: -12, y: -56, rx: 28, ry: 12 },
-      ];
-      pads.forEach((pad, index) => {
+      BONSAI_PADS.forEach((pad, index) => {
+        const sway = Math.sin(elapsedTime * 0.8 + tree.x * 0.01 + index) * 1.4;
+        const lift = Math.sin(elapsedTime * 0.6 + index * 1.7) * 0.7;
+        context.save();
+        context.translate(sway, lift);
         context.fillStyle = level.foliage[index % level.foliage.length];
         context.beginPath();
         context.ellipse(pad.x, pad.y, pad.rx, pad.ry, index % 2 ? -0.08 : 0.08, 0, Math.PI * 2);
@@ -1541,6 +1723,7 @@
         context.beginPath();
         context.ellipse(pad.x - 3, pad.y - 5, pad.rx * 0.7, 3, 0, Math.PI, Math.PI * 2);
         context.stroke();
+        context.restore();
       });
 
       context.restore();
@@ -1548,16 +1731,7 @@
 
     drawGardenDetails(level, elapsedTime) {
       const context = this.context;
-      const stones = [
-        { x: 322, y: 470, rx: 25, ry: 10 },
-        { x: 364, y: 467, rx: 17, ry: 8 },
-        { x: 666, y: 470, rx: 28, ry: 11 },
-        { x: 714, y: 468, rx: 17, ry: 8 },
-        { x: 127, y: 465, rx: 14, ry: 7 },
-        { x: 841, y: 464, rx: 18, ry: 8 },
-      ];
-
-      stones.forEach((stone, index) => {
+      GARDEN_STONES.forEach((stone, index) => {
         const gradient = context.createLinearGradient(stone.x, stone.y - stone.ry, stone.x, stone.y + stone.ry);
         gradient.addColorStop(0, index % 2 ? "#a29b7f" : "#8e927f");
         gradient.addColorStop(1, "#515c53");
@@ -1585,12 +1759,7 @@
         context.fill();
       }
 
-      const plants = [
-        { x: 75, y: 468 }, { x: 294, y: 468 }, { x: 392, y: 398 },
-        { x: 610, y: 398 }, { x: 729, y: 468 }, { x: 886, y: 468 },
-        { x: 102, y: 346 }, { x: 310, y: 346 }, { x: 891, y: 338 },
-      ];
-      plants.forEach((plant, index) => {
+      GARDEN_PLANTS.forEach((plant, index) => {
         const sway = Math.sin(elapsedTime * 1.2 + index * 2) * 2;
         context.strokeStyle = level.foliage[index % level.foliage.length];
         context.lineWidth = 2;
@@ -1689,7 +1858,7 @@
       context.restore();
     }
 
-    drawVehicle(vehicle, level) {
+    drawVehicle(vehicle, level, elapsedTime) {
       const context = this.context;
       const model = vehicle.state;
       context.save();
@@ -1802,10 +1971,14 @@
       context.fillStyle = "#e0c779";
       context.strokeStyle = "#453d2d";
       context.lineWidth = 2;
+      const pivotPulse = 6.5 + (Math.sin(elapsedTime * 4) + 1) * 0.6;
+      context.shadowColor = level.accent;
+      context.shadowBlur = 7 + Math.sin(elapsedTime * 4) * 2;
       context.beginPath();
-      context.arc(model.reflectorPivot.x, model.reflectorPivot.y, 6.5, 0, Math.PI * 2);
+      context.arc(model.reflectorPivot.x, model.reflectorPivot.y, pivotPulse, 0, Math.PI * 2);
       context.fill();
       context.stroke();
+      context.shadowBlur = 0;
       context.fillStyle = "#fff1bd";
       context.beginPath();
       context.arc(model.reflectorPivot.x, model.reflectorPivot.y, 2.2, 0, Math.PI * 2);
@@ -1877,10 +2050,13 @@
   class HUD {
     constructor(context) {
       this.context = context;
+      this.hitRegions = [];
+      this.hitRegionCount = 0;
     }
 
-    render(level, levelIndex, vehicle, receiverProgress, hazards, levelTime, outcome, muted) {
+    renderGameplay(level, levelIndex, vehicle, receiverProgress, hazards, levelTime, muted) {
       const context = this.context;
+      this.hitRegionCount = 0;
       context.save();
       context.fillStyle = "rgba(13, 26, 30, 0.88)";
       context.beginPath();
@@ -1912,7 +2088,7 @@
       const controlY = level.tutorial.length > 2 ? 145 : 129;
       context.fillText("W/S or ↑/↓ DRIVE   ·   A/D STEER   ·   MOUSE AIM", 40, controlY);
       context.fillText(
-        `SPACE ${vehicle.state.reflectorLocked ? "UNLOCK" : "LOCK"} AIM   ·   R RESTART   ·   M MUTE   ·   F3 DEBUG`,
+        `SPACE ${vehicle.state.reflectorLocked ? "UNLOCK" : "LOCK"} AIM   ·   P PAUSE   ·   R RESTART`,
         40,
         controlY + 15,
       );
@@ -1973,7 +2149,10 @@
         context.textAlign = "left";
       });
       const objectiveY = 76 + receiverProgress.length * 25;
-      const chargedCount = receiverProgress.filter((receiver) => receiver.activated).length;
+      let chargedCount = 0;
+      for (let index = 0; index < receiverProgress.length; index += 1) {
+        chargedCount += Number(receiverProgress[index].activated);
+      }
       context.fillStyle = "#e2dba9";
       context.font = "600 10px Trebuchet MS, sans-serif";
       context.fillText(
@@ -1983,21 +2162,22 @@
         668,
         objectiveY,
       );
-      const hazardStatus = hazards.some((hazard) => hazard.state === "active")
+      let hasActiveHazard = false;
+      let hasWarningHazard = false;
+      for (let index = 0; index < hazards.length; index += 1) {
+        hasActiveHazard ||= hazards[index].state === "active";
+        hasWarningHazard ||= hazards[index].state === "warning";
+      }
+      const hazardStatus = hasActiveHazard
         ? "KNOT ACTIVE — MOVE CLEAR"
-        : hazards.some((hazard) => hazard.state === "warning")
-          ? "KNOT WARNING — REPOSITION"
-          : "ROUTE THE BEAM VIA A WALL";
-      context.fillStyle = hazards.some((hazard) => hazard.state !== "inactive") ? "#ffac86" : "#b8cdb5";
+        : hasWarningHazard ? "KNOT WARNING — REPOSITION" : "ROUTE THE BEAM VIA A WALL";
+      context.fillStyle = hasActiveHazard || hasWarningHazard ? "#ffac86" : "#b8cdb5";
       context.fillText(hazardStatus, 668, objectiveY + 17);
       context.textAlign = "right";
       context.fillStyle = state.debugCollisions ? "#ff8be6" : "rgba(0,0,0,0)";
       context.fillText(state.debugCollisions ? "DEBUG" : "", 920, objectiveY + 17);
       context.restore();
 
-      if (outcome !== "playing") {
-        this.drawOutcomeOverlay(outcome);
-      }
     }
 
     formatTime(seconds) {
@@ -2006,38 +2186,305 @@
       return `${minutes}:${remainingSeconds}`;
     }
 
-    drawOutcomeOverlay(outcome) {
+    addHitRegion(id, x, y, width, height, disabled = false) {
+      if (disabled) {
+        return null;
+      }
+      let region = this.hitRegions[this.hitRegionCount];
+      if (!region) {
+        region = {};
+        this.hitRegions.push(region);
+      }
+      region.id = id;
+      region.x = x;
+      region.y = y;
+      region.width = width;
+      region.height = height;
+      this.hitRegionCount += 1;
+      return region;
+    }
+
+    getHitAt(position) {
+      for (let index = this.hitRegionCount - 1; index >= 0; index -= 1) {
+        const region = this.hitRegions[index];
+        if (
+          position.x >= region.x &&
+          position.x <= region.x + region.width &&
+          position.y >= region.y &&
+          position.y <= region.y + region.height
+        ) {
+          return region;
+        }
+      }
+      return null;
+    }
+
+    drawButton(id, label, x, y, width, height, pointer, disabled = false, secondary = "") {
       const context = this.context;
-      const success = outcome === "victory";
-      const title = success ? "SUNLIGHT, PERFECTLY ROUTED" : "THE CANOPY CAUGHT YOU";
-      const description = success
-        ? "Every receiver is glowing. The terrace is in balance."
-        : outcome === "timeout"
-          ? "The last light faded before every node could charge."
-          : "An active branch knot tangled the solar cart.";
+      this.addHitRegion(id, x, y, width, height, disabled);
+      const hovered = !disabled && pointer &&
+        pointer.x >= x && pointer.x <= x + width &&
+        pointer.y >= y && pointer.y <= y + height;
       context.save();
-      context.fillStyle = success ? "rgba(10, 25, 23, 0.68)" : "rgba(10, 19, 23, 0.78)";
+      context.fillStyle = disabled
+        ? "rgba(89, 91, 77, 0.46)"
+        : hovered ? "rgba(113, 143, 96, 0.8)" : "rgba(70, 99, 73, 0.72)";
+      context.strokeStyle = disabled
+        ? "rgba(195, 188, 148, 0.16)"
+        : hovered ? "#e5d79d" : "rgba(218, 210, 165, 0.52)";
+      context.lineWidth = hovered ? 2 : 1;
+      context.beginPath();
+      context.roundRect(x, y, width, height, 10);
+      context.fill();
+      context.stroke();
+      context.fillStyle = disabled ? "#8f9781" : "#f1efd9";
+      context.textAlign = "center";
+      context.font = "600 15px Trebuchet MS, sans-serif";
+      context.fillText(label, x + width / 2, secondary ? y + height / 2 - 3 : y + height / 2 + 5);
+      if (secondary) {
+        context.fillStyle = disabled ? "#969984" : "#c2d0b1";
+        context.font = "11px Trebuchet MS, sans-serif";
+        context.fillText(secondary, x + width / 2, y + height / 2 + 15);
+      }
+      context.restore();
+    }
+
+    drawModal(title, subtitle, x, y, width, height) {
+      const context = this.context;
+      context.save();
+      context.fillStyle = "rgba(7, 17, 20, 0.62)";
       context.fillRect(0, 0, WIDTH, HEIGHT);
-      context.fillStyle = success ? "#1d3029" : "#241f1c";
-      context.strokeStyle = success ? "#d8ce8e" : "#d1845c";
+      context.fillStyle = "rgba(24, 42, 37, 0.96)";
+      context.strokeStyle = "rgba(221, 207, 151, 0.72)";
       context.lineWidth = 2;
       context.beginPath();
-      context.roundRect(236, 214, 488, 172, 18);
+      context.roundRect(x, y, width, height, 20);
       context.fill();
       context.stroke();
       context.textAlign = "center";
-      context.fillStyle = success ? "#f3efd8" : "#f3d9b2";
-      context.font = "600 26px Trebuchet MS, sans-serif";
-      context.fillText(title, WIDTH / 2, 268);
-      context.fillStyle = "#c9cdb8";
-      context.font = "16px Trebuchet MS, sans-serif";
-      context.fillText(description, WIDTH / 2, 307);
-      context.fillStyle = success ? "#f3d982" : "#f3d982";
-      context.font = "600 14px Trebuchet MS, sans-serif";
-      context.fillText("R RESTART   ·   1 / 2 SELECT LEVEL", WIDTH / 2, 350);
+      context.fillStyle = "#f3efd8";
+      context.font = "600 25px Trebuchet MS, sans-serif";
+      context.fillText(title, WIDTH / 2, y + 52);
+      context.fillStyle = "#c1ceb5";
+      context.font = "14px Trebuchet MS, sans-serif";
+      context.fillText(subtitle, WIDTH / 2, y + 78);
       context.restore();
     }
+
+    renderMenu(pointer) {
+      const context = this.context;
+      this.hitRegionCount = 0;
+
+      if (state.gameState === "MENU") {
+        if (state.menuPanel === "main") {
+          this.drawModal("Canopy-Pruning Catoptric", "A miniature garden of light, patience, and reflection.", 238, 70, 484, 460);
+          context.save();
+          context.fillStyle = "#d3d9b3";
+          context.textAlign = "center";
+          context.font = "13px Trebuchet MS, sans-serif";
+          context.fillText("静かな庭に、光の道を。", WIDTH / 2, 190);
+          context.restore();
+          const nextLevel = Math.min(state.unlockedLevel, LEVELS.length - 1);
+          this.drawButton(
+            "play",
+            state.bestTimes[LEVELS.length - 1] === null ? "PLAY" : "PLAY AGAIN",
+            330,
+            220,
+            300,
+            52,
+            pointer,
+            false,
+            `Begin ${LEVELS[nextLevel].name}`,
+          );
+          this.drawButton("levels", "LEVEL SELECT", 330, 282, 300, 48, pointer);
+          this.drawButton("instructions", "CONTROLS & INSTRUCTIONS", 330, 340, 300, 48, pointer);
+          this.drawButton("audio", "AUDIO SETTINGS", 330, 398, 300, 48, pointer);
+          context.save();
+          context.fillStyle = "#b8c5a5";
+          context.textAlign = "center";
+          context.font = "11px Trebuchet MS, sans-serif";
+          context.fillText(this.getBestSummary(), WIDTH / 2, 490);
+          context.restore();
+        } else if (state.menuPanel === "instructions") {
+          this.drawModal("A quiet hand, a redirected sun", "Controls & garden guide", 180, 95, 600, 410);
+          this.drawInstructionLines(CONTROL_INSTRUCTIONS, 248, 188);
+          this.drawButton("back", "BACK TO MENU", 380, 442, 200, 42, pointer);
+        } else {
+          this.drawModal("Sound of the garden", "Audio settings", 210, 125, 540, 350);
+          context.save();
+          context.fillStyle = "#e7e1bf";
+          context.textAlign = "center";
+          context.font = "14px Trebuchet MS, sans-serif";
+          context.fillText(state.muted ? "Sound is muted" : "Sound is on", 480, 226);
+          context.fillText(`MASTER VOLUME  ${Math.round(state.audioVolume * 100)}%`, 480, 294);
+          context.fillStyle = "rgba(220, 226, 202, 0.2)";
+          context.beginPath();
+          context.roundRect(330, 310, 300, 12, 6);
+          context.fill();
+          context.fillStyle = "#a9c999";
+          context.beginPath();
+          context.roundRect(330, 310, 300 * state.audioVolume, 12, 6);
+          context.fill();
+          context.fillStyle = "#efe2ad";
+          context.beginPath();
+          context.arc(330 + 300 * state.audioVolume, 316, 9, 0, Math.PI * 2);
+          context.fill();
+          context.restore();
+          this.addHitRegion("volume", 320, 295, 320, 42);
+          this.drawButton("toggle-mute", state.muted ? "UNMUTE" : "MUTE", 365, 355, 110, 44, pointer);
+          this.drawButton("back", "BACK TO MENU", 485, 355, 150, 44, pointer);
+        }
+      } else if (state.gameState === "LEVEL_SELECT") {
+        this.drawModal("Choose your terrace", "Select an unlocked garden to begin.", 140, 88, 680, 424);
+        for (let index = 0; index < LEVELS.length; index += 1) {
+          this.drawLevelCard(index, index === state.selectedLevel, pointer);
+        }
+        this.drawButton("back", "BACK TO MENU", 380, 445, 200, 42, pointer);
+      } else if (state.gameState === "PAUSED") {
+        this.drawModal(
+          "A moment of stillness",
+          state.pausedByVisibility ? "Paused because this tab was hidden." : "The terrace is paused.",
+          300,
+          150,
+          360,
+          300,
+        );
+        this.drawButton("resume", "RESUME", 350, 248, 260, 46, pointer);
+        this.drawButton("restart", "RESTART TERRACE", 350, 304, 260, 44, pointer);
+        this.drawButton("return-menu", "RETURN TO MENU", 350, 358, 260, 44, pointer);
+      } else if (state.gameState === "LEVEL_COMPLETE") {
+        this.drawVictoryCelebration();
+        this.drawModal("Terrace restored", "A fine path of indirect sunlight.", 240, 165, 480, 270);
+        this.drawCompletionSummary();
+        this.drawButton("next-level", "CONTINUE TO LEVEL 2", 340, 340, 280, 46, pointer);
+        this.drawButton("return-menu", "RETURN TO MENU", 360, 395, 240, 40, pointer);
+      } else if (state.gameState === "GAME_COMPLETE") {
+        this.drawVictoryCelebration();
+        this.drawModal("The garden is in balance", "Every receiver glows beneath the canopy.", 220, 160, 520, 285);
+        this.drawCompletionSummary();
+        this.drawButton("return-menu", "RETURN TO MENU", 360, 360, 240, 46, pointer);
+      } else if (state.gameState === "GAME_OVER") {
+        const message = state.outcome === "timeout"
+          ? "Time ran out before every receiver could charge."
+          : "An active branch knot tangled the solar cart.";
+        this.drawModal("The canopy caught you", message, 240, 165, 480, 270);
+        this.drawButton("retry", "TRY AGAIN", 350, 305, 260, 46, pointer);
+        this.drawButton("return-menu", "RETURN TO MENU", 360, 365, 240, 42, pointer);
+      }
+    }
+
+    getBestSummary() {
+      let summary = "";
+      for (let index = 0; index < state.bestTimes.length; index += 1) {
+        const bestTime = state.bestTimes[index];
+        if (bestTime !== null) {
+          summary += `${summary ? "     " : "PERSONAL BEST  ·  "}L${index + 1} ${this.formatTime(bestTime)}`;
+        }
+      }
+      return summary || "Two terraces await. Complete the starter route to unlock Level 2.";
+    }
+
+    drawVictoryCelebration() {
+      const context = this.context;
+      context.save();
+      for (let index = 0; index < 18; index += 1) {
+        const phase = state.elapsedTime * 0.55 + index * 0.73;
+        const x = WIDTH / 2 + Math.cos(phase) * (245 + index % 4 * 13);
+        const y = 300 + Math.sin(phase * 1.2) * (110 + index % 5 * 9);
+        context.globalAlpha = 0.25 + (Math.sin(phase * 1.8) + 1) * 0.2;
+        context.fillStyle = index % 3 === 0 ? "#fff2bc" : "#c8dfb5";
+        context.shadowColor = "#e9d889";
+        context.shadowBlur = 10;
+        context.beginPath();
+        context.arc(x, y, 1.5 + index % 3 * 0.5, 0, Math.PI * 2);
+        context.fill();
+      }
+      context.restore();
+    }
+
+    drawLevelCard(index, selected, pointer) {
+      const context = this.context;
+      const level = LEVELS[index];
+      const x = index === 0 ? 190 : 500;
+      const y = 188;
+      const width = 270;
+      const height = 220;
+      const locked = index > state.unlockedLevel;
+      const hovered = !locked && pointer &&
+        pointer.x >= x && pointer.x <= x + width &&
+        pointer.y >= y && pointer.y <= y + height;
+      this.addHitRegion(`level-${index}`, x, y, width, height, locked);
+      context.save();
+      context.fillStyle = locked ? "rgba(56, 64, 56, 0.78)" : hovered ? "rgba(87, 116, 79, 0.84)" : "rgba(51, 79, 62, 0.82)";
+      context.strokeStyle = selected ? "#e5d79d" : "rgba(218, 210, 165, 0.4)";
+      context.lineWidth = selected ? 2 : 1;
+      context.beginPath();
+      context.roundRect(x, y, width, height, 14);
+      context.fill();
+      context.stroke();
+      context.textAlign = "center";
+      context.fillStyle = locked ? "#a1a48e" : "#f0eed9";
+      context.font = "600 17px Trebuchet MS, sans-serif";
+      context.fillText(`0${index + 1}  ${level.name}`, x + width / 2, y + 42, width - 24);
+      context.fillStyle = locked ? "#929885" : "#c9d4bb";
+      context.font = "12px Trebuchet MS, sans-serif";
+      context.fillText(level.subtitle, x + width / 2, y + 76, width - 30);
+      context.fillText(
+        locked
+          ? "Complete Level 1 to unlock"
+          : `Best  ${this.formatBestTime(state.bestTimes[index])}`,
+        x + width / 2,
+        y + 112,
+      );
+      context.fillStyle = locked ? "#807f6f" : level.accent;
+      context.font = "600 11px Trebuchet MS, sans-serif";
+      context.fillText(locked ? "LOCKED" : "CLICK TO BEGIN", x + width / 2, y + 174);
+      context.restore();
+    }
+
+    drawInstructionLines(lines, x, y) {
+      const context = this.context;
+      lines.forEach((line, index) => {
+        const lineY = y + index * 30;
+        context.fillStyle = "#e4d7a4";
+        context.textAlign = "left";
+        context.font = "600 12px Trebuchet MS, sans-serif";
+        context.fillText(line[0], x, lineY);
+        context.fillStyle = "#c4d0b9";
+        context.font = "12px Trebuchet MS, sans-serif";
+        context.fillText(line[1], x + 170, lineY);
+      });
+    }
+
+    drawCompletionSummary() {
+      const context = this.context;
+      const index = state.currentLevel;
+      context.save();
+      context.fillStyle = "#e1d9b3";
+      context.textAlign = "center";
+      context.font = "13px Trebuchet MS, sans-serif";
+      context.fillText(
+        `Best time  ${this.formatBestTime(state.bestTimes[index])}    ·    All objectives charged`,
+        WIDTH / 2,
+        282,
+      );
+      context.restore();
+    }
+
+    formatBestTime(seconds) {
+      return seconds === null ? "—" : this.formatTime(seconds);
+    }
   }
+
+  const GAME_STATE_TRANSITIONS = {
+    MENU: ["LEVEL_SELECT", "PLAYING"],
+    LEVEL_SELECT: ["MENU", "PLAYING"],
+    PLAYING: ["PAUSED", "LEVEL_COMPLETE", "GAME_OVER", "GAME_COMPLETE", "MENU"],
+    PAUSED: ["PLAYING", "MENU"],
+    LEVEL_COMPLETE: ["PLAYING", "LEVEL_SELECT", "MENU"],
+    GAME_OVER: ["PLAYING", "LEVEL_SELECT", "MENU"],
+    GAME_COMPLETE: ["PLAYING", "LEVEL_SELECT", "MENU"],
+  };
 
   class Game {
     constructor(canvas) {
@@ -2052,9 +2499,22 @@
       this.levelManager = new LevelManager();
       this.receiverManager = new ReceiverManager();
       this.hazardManager = new HazardManager(LEVELS);
-      this.hazards = [];
+      this.hazards = this.hazardManager.update(0, 0);
+      this.collisionList = SOLID_COLLIDERS.slice();
+      this.hazardColliderPool = LEVELS.map((level) =>
+        level.hazards.map((hazard) => ({
+          type: "circle",
+          x: hazard.x,
+          y: hazard.y,
+          radius: hazard.radius,
+          category: "hazard",
+          id: hazard.id,
+        })),
+      );
       this.audio = new AudioSystem();
-      this.opticalScene = null;
+      this.audio.muted = state.muted;
+      this.audio.volume = state.audioVolume;
+      this.opticalScene = this.optics.getScene(LEVELS[0], this.vehicle);
       this.previousBumperSignature = "";
       this.previousHazardStates = [];
       this.reflectorSoundCooldown = 0;
@@ -2064,8 +2524,17 @@
       this.renderer = new Renderer(this.context);
       this.hud = new HUD(this.context);
       this.lastFrameTime = 0;
+      this.animationFrameId = 0;
+      this.loopStarted = false;
+      this.resizeCanvas = this.resizeCanvas.bind(this);
+      this.onVisibilityChange = this.onVisibilityChange.bind(this);
       this.frame = this.frame.bind(this);
+      window.addEventListener("resize", this.resizeCanvas);
+      document.addEventListener("visibilitychange", this.onVisibilityChange);
       this.canvas.addEventListener("pointerdown", (event) => {
+        if (state.gameState !== "PLAYING" && state.gameState !== "PAUSED") {
+          return;
+        }
         const bounds = this.canvas.getBoundingClientRect();
         const x = ((event.clientX - bounds.left) / bounds.width) * WIDTH;
         const y = ((event.clientY - bounds.top) / bounds.height) * HEIGHT;
@@ -2073,18 +2542,47 @@
           this.toggleMute();
         }
       });
+      this.resizeCanvas();
     }
 
     start() {
+      if (this.loopStarted) {
+        return;
+      }
+      this.loopStarted = true;
       state.running = true;
-      requestAnimationFrame(this.frame);
+      this.lastFrameTime = 0;
+      this.animationFrameId = requestAnimationFrame(this.frame);
+    }
+
+    resizeCanvas() {
+      const pixelRatio = Math.min(window.devicePixelRatio || 1, 3);
+      const backingWidth = Math.round(WIDTH * pixelRatio);
+      const backingHeight = Math.round(HEIGHT * pixelRatio);
+      if (this.canvas.width !== backingWidth || this.canvas.height !== backingHeight) {
+        this.canvas.width = backingWidth;
+        this.canvas.height = backingHeight;
+      }
+      this.context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+    }
+
+    onVisibilityChange() {
+      this.lastFrameTime = 0;
+      if (document.hidden && state.gameState === "PLAYING") {
+        state.pausedByVisibility = true;
+        this.transitionTo("PAUSED");
+        this.audio.setEngine(false, 0);
+        this.engineSoundActive = false;
+        this.input.pressed.clear();
+        this.input.held.clear();
+      }
     }
 
     frame(timestamp) {
-      if (!state.running) {
+      if (!this.loopStarted) {
         return;
       }
-
+      this.animationFrameId = 0;
       state.deltaTime = this.lastFrameTime
         ? Math.min((timestamp - this.lastFrameTime) / 1000, 0.05)
         : 0;
@@ -2093,24 +2591,36 @@
 
       this.update(state.deltaTime);
       this.render();
-      requestAnimationFrame(this.frame);
+      if (this.loopStarted && !this.animationFrameId) {
+        this.animationFrameId = requestAnimationFrame(this.frame);
+      }
     }
 
     update(deltaTime) {
+      state.transitionAlpha = Math.min(1, state.transitionAlpha + deltaTime * 3);
       const pressed = this.input.consumePressed();
-      if (pressed.has("KeyR")) {
-        this.restart();
-        return;
+      const click = this.input.consumeClick();
+      if (click) {
+        const hit = this.hud.getHitAt(click);
+        if (hit) {
+          this.handleMenuAction(hit.id, click, hit);
+        }
       }
       if (pressed.has("KeyM")) {
         this.toggleMute();
       }
+      if (this.handleKeyboard(pressed)) {
+        return;
+      }
+      if (state.gameState !== "PLAYING") {
+        return;
+      }
+
       if (pressed.has("F3")) {
         state.debugCollisions = !state.debugCollisions;
       }
-      if (pressed.has("Digit1")) this.selectLevel(0);
-      if (pressed.has("Digit2")) this.selectLevel(1);
-      if (state.gameOver) {
+      if (pressed.has("KeyR")) {
+        this.restart();
         return;
       }
       if (pressed.has("Space")) {
@@ -2119,6 +2629,123 @@
           state.vehicle.targetReflectorRotation = state.vehicle.reflectorRotation;
         }
       }
+      this.updateGameplay(deltaTime);
+    }
+
+    handleKeyboard(pressed) {
+      const pauseKey = pressed.has("Escape") || pressed.has("KeyP");
+      if (state.gameState === "PLAYING" && pauseKey) {
+        state.pausedByVisibility = false;
+        this.transitionTo("PAUSED");
+        this.stopEngineSound();
+        return true;
+      }
+      if (state.gameState === "PAUSED") {
+        if (pauseKey || pressed.has("Enter") || pressed.has("Space")) {
+          state.pausedByVisibility = false;
+          this.transitionTo("PLAYING");
+          return true;
+        }
+        return false;
+      }
+      if (state.gameState === "MENU") {
+        if (pressed.has("Escape")) {
+          if (state.menuPanel !== "main") {
+            state.menuPanel = "main";
+            state.transitionAlpha = 0;
+          }
+          return true;
+        }
+        if ((pressed.has("Enter") || pressed.has("Space")) && state.menuPanel === "main") {
+          this.startLevel(state.unlockedLevel);
+          return true;
+        }
+        return false;
+      }
+      if (state.gameState === "LEVEL_SELECT") {
+        if (pressed.has("Escape")) {
+          this.returnToMenu();
+          return true;
+        }
+        if (pressed.has("ArrowLeft") || pressed.has("ArrowRight")) {
+          const direction = pressed.has("ArrowRight") ? 1 : -1;
+          state.selectedLevel = Math.max(
+            0,
+            Math.min(state.unlockedLevel, state.selectedLevel + direction),
+          );
+          return true;
+        }
+        if (pressed.has("Enter") || pressed.has("Space")) {
+          this.startLevel(state.selectedLevel);
+          return true;
+        }
+        return false;
+      }
+      if (state.gameState === "LEVEL_COMPLETE") {
+        if (pressed.has("Enter") || pressed.has("Space")) {
+          this.startLevel(state.currentLevel + 1);
+          return true;
+        }
+        if (pressed.has("Escape")) {
+          this.returnToMenu();
+          return true;
+        }
+      }
+      if (state.gameState === "GAME_OVER") {
+        if (pressed.has("Enter") || pressed.has("KeyR")) {
+          this.restart();
+          return true;
+        }
+        if (pressed.has("Escape")) {
+          this.returnToMenu();
+          return true;
+        }
+      }
+      if (state.gameState === "GAME_COMPLETE") {
+        if (pressed.has("Enter") || pressed.has("Escape")) {
+          this.returnToMenu();
+          return true;
+        }
+      }
+      return false;
+    }
+
+    handleMenuAction(action, position, region) {
+      if (action === "play") {
+        this.startLevel(state.unlockedLevel);
+      } else if (action === "levels") {
+        state.selectedLevel = Math.min(state.currentLevel, state.unlockedLevel);
+        this.transitionTo("LEVEL_SELECT");
+      } else if (action === "instructions" || action === "audio") {
+        state.menuPanel = action;
+        state.transitionAlpha = 0;
+      } else if (action === "back") {
+        if (state.gameState === "MENU") {
+          state.menuPanel = "main";
+          state.transitionAlpha = 0;
+        } else {
+          this.returnToMenu();
+        }
+      } else if (action.indexOf("level-") === 0) {
+        this.startLevel(Number(action.slice(6)));
+      } else if (action === "volume") {
+        this.setAudioVolume((position.x - region.x) / region.width);
+      } else if (action === "toggle-mute") {
+        this.toggleMute();
+      } else if (action === "resume") {
+        state.pausedByVisibility = false;
+        this.transitionTo("PLAYING");
+      } else if (action === "restart" || action === "retry") {
+        this.restart();
+      } else if (action === "next-level") {
+        this.startLevel(state.currentLevel + 1);
+      } else if (action === "return-menu") {
+        this.returnToMenu();
+      }
+    }
+
+    updateGameplay(deltaTime) {
+      state.collisionFlash = Math.max(0, state.collisionFlash - deltaTime * 2.8);
       this.vehicle.aimAt(this.input.pointerPosition);
       this.physics.update(state.player, deltaTime);
       state.levelTime += deltaTime;
@@ -2138,30 +2765,25 @@
       this.lastReflectorTarget = state.vehicle.targetReflectorRotation;
 
       this.hazards = this.hazardManager.update(state.currentLevel, deltaTime);
-      const hazards = this.hazards;
-      hazards.forEach((hazard, index) => {
+      for (let index = 0; index < this.hazards.length; index += 1) {
+        const hazard = this.hazards[index];
         if (hazard.state === "warning" && this.previousHazardStates[index] !== "warning") {
           this.audio.play("warning");
         }
         this.previousHazardStates[index] = hazard.state;
-      });
+      }
 
-      const hazardColliders = hazards
-        .filter((hazard) => hazard.state === "active")
-        .map((hazard) => ({
-          type: "circle",
-          x: hazard.x,
-          y: hazard.y,
-          radius: hazard.currentRadius,
-          category: "hazard",
-          id: hazard.id,
-        }));
+      this.updateCollisionList();
       const impact = this.physics.updateVehicle(
         this.vehicle,
         this.input,
         deltaTime,
-        [...SOLID_COLLIDERS, ...hazardColliders],
+        this.collisionList,
       );
+      if (impact) {
+        state.collisionFlash = Math.min(1, 0.3 + impact.impactSpeed / 90);
+        state.collisionFlashX = impact.positionX;
+      }
       const isMoving = Math.abs(state.vehicle.velocity.x) > 8;
       if (isMoving !== this.engineSoundActive) {
         this.audio.setEngine(isMoving, state.vehicle.velocity.x);
@@ -2174,72 +2796,118 @@
         return;
       }
 
-      if (this.levelManager.currentLevel.timeLimit &&
-          state.levelTime >= this.levelManager.currentLevel.timeLimit) {
+      const level = this.levelManager.currentLevel;
+      if (level.timeLimit && state.levelTime >= level.timeLimit) {
         this.finish("timeout");
         return;
       }
 
-      this.opticalScene = this.optics.getScene(this.levelManager.currentLevel, this.vehicle);
-      const bumperSignature = this.opticalScene.reflections
-        .filter((reflection) => reflection.type === "bumper")
-        .map((reflection) => reflection.surfaceIndex)
-        .join(",");
+      this.opticalScene = this.optics.getScene(level, this.vehicle);
+      let bumperSignature = "";
+      for (let index = 0; index < this.opticalScene.reflections.length; index += 1) {
+        const reflection = this.opticalScene.reflections[index];
+        if (reflection.type === "bumper") {
+          bumperSignature += `${reflection.surfaceIndex},`;
+        }
+      }
       if (bumperSignature && bumperSignature !== this.previousBumperSignature) {
         this.audio.play("reflection");
       }
       this.previousBumperSignature = bumperSignature;
 
-      const progressBefore = state.receiverProgress[state.currentLevel].map((node) => node.activated);
       this.receiverManager.update(
         state.currentLevel,
-        this.levelManager.currentLevel.receivers,
+        level.receivers,
         this.opticalScene,
         deltaTime,
       );
-      const progress = state.receiverProgress[state.currentLevel];
-      const activatedNode = progress.some((node, index) => node.activated && !progressBefore[index]);
-      const chargeableHit = this.opticalScene.receiverHits.some((hit) =>
-        progress.some((node) => node.id === hit.id && !node.activated),
-      );
-      if (activatedNode) {
+      if (this.receiverManager.activatedThisFrame) {
         this.audio.play("activation");
-      } else if (chargeableHit && this.chargeSoundCooldown === 0) {
+      } else if (this.receiverManager.chargeableHit && this.chargeSoundCooldown === 0) {
         this.audio.play("charge");
         this.chargeSoundCooldown = 0.55;
       }
 
-      if (progress.every((node) => node.activated)) {
+      let allCharged = true;
+      const progress = state.receiverProgress[state.currentLevel];
+      for (let index = 0; index < progress.length; index += 1) {
+        if (!progress[index].activated) {
+          allCharged = false;
+          break;
+        }
+      }
+      if (allCharged) {
         this.finish("victory");
       }
     }
 
-    restart() {
-      state.elapsedTime = 0;
-      state.levelTime = 0;
-      state.currentLevel = 0;
-      state.gameOver = false;
+    updateCollisionList() {
+      this.collisionList.length = SOLID_COLLIDERS.length;
+      const hazardColliders = this.hazardColliderPool[state.currentLevel];
+      for (let index = 0; index < this.hazards.length; index += 1) {
+        const hazard = this.hazards[index];
+        if (hazard.state !== "active") {
+          continue;
+        }
+        const collider = hazardColliders[index];
+        collider.x = hazard.x;
+        collider.y = hazard.y;
+        collider.radius = hazard.currentRadius;
+        this.collisionList.push(collider);
+      }
+    }
+
+    transitionTo(nextState) {
+      if (state.gameState !== nextState &&
+          !GAME_STATE_TRANSITIONS[state.gameState].includes(nextState)) {
+        throw new Error(`Invalid game state transition: ${state.gameState} -> ${nextState}.`);
+      }
+      state.gameState = nextState;
+      state.gameOver = nextState === "GAME_OVER";
+      state.transitionAlpha = 0;
+      if (nextState !== "PAUSED") {
+        state.pausedByVisibility = false;
+      }
+    }
+
+    startLevel(index) {
+      if (index < 0 || index >= LEVELS.length || index > state.unlockedLevel) {
+        return;
+      }
+      state.currentLevel = index;
+      state.selectedLevel = index;
       state.outcome = "playing";
+      state.levelTime = 0;
       state.debugCollisions = false;
-      this.receiverManager.reset();
-      this.hazardManager.reset();
-      this.hazards = [];
-      this.previousHazardStates = [];
-      this.previousBumperSignature = "";
-      this.opticalScene = null;
-      this.audio.setEngine(false, 0);
-      this.engineSoundActive = false;
+      const progress = state.receiverProgress[index];
+      for (let receiverIndex = 0; receiverIndex < progress.length; receiverIndex += 1) {
+        progress[receiverIndex].charge = 0;
+        progress[receiverIndex].activated = false;
+        progress[receiverIndex].activatedAt = null;
+      }
+      this.stopEngineSound();
       this.resetVehicle();
       Object.assign(state.player, {
         x: 220,
         y: 438,
-        width: 46,
-        height: 48,
         velocityX: 0,
         velocityY: 0,
       });
       this.input.pointerPosition = null;
+      this.hazardManager.resetLevel(index);
+      this.hazards = this.hazardManager.update(index, 0);
+      this.previousHazardStates.length = 0;
+      this.previousBumperSignature = "";
+      this.opticalScene = this.optics.getScene(LEVELS[index], this.vehicle);
+      this.updateCollisionList();
+      state.collisionFlash = 0;
+      state.collisionFlashX = state.vehicle.position.x;
       this.lastFrameTime = 0;
+      this.transitionTo("PLAYING");
+    }
+
+    restart() {
+      this.startLevel(state.currentLevel);
     }
 
     resetVehicle() {
@@ -2262,96 +2930,103 @@
       this.lastReflectorTarget = state.vehicle.targetReflectorRotation;
     }
 
-    selectLevel(index) {
-      if (index < 0 || index >= LEVELS.length ||
-          (index === state.currentLevel && !state.gameOver)) {
-        return;
-      }
-      this.levelManager.selectLevel(index);
-      state.levelTime = 0;
-      state.gameOver = false;
+    returnToMenu() {
+      state.menuPanel = "main";
       state.outcome = "playing";
-      if (this.engineSoundActive) {
-        this.audio.setEngine(false, 0);
-        this.engineSoundActive = false;
-      }
-      const progress = state.receiverProgress[index];
-      progress.forEach((node) => {
-        node.charge = 0;
-        node.activated = false;
-        node.activatedAt = null;
-      });
-      this.resetVehicle();
-      this.input.pointerPosition = null;
-      this.hazardManager.resetLevel(index);
+      this.stopEngineSound();
+      this.transitionTo("MENU");
       this.hazards = [];
-      this.previousHazardStates = [];
-      this.previousBumperSignature = "";
-      this.opticalScene = null;
-      this.lastFrameTime = 0;
+      this.previousHazardStates.length = 0;
     }
 
     finish(outcome) {
-      if (state.outcome !== "playing") {
+      if (state.gameState !== "PLAYING") {
         return;
       }
       state.outcome = outcome;
-      state.gameOver = true;
-      this.audio.setEngine(false, 0);
-      this.engineSoundActive = false;
-      this.audio.play(outcome === "victory" ? "victory" : "failure");
+      this.stopEngineSound();
+      if (outcome === "victory") {
+        const previousBest = state.bestTimes[state.currentLevel];
+        if (previousBest === null || state.levelTime < previousBest) {
+          state.bestTimes[state.currentLevel] = state.levelTime;
+        }
+        if (state.currentLevel < LEVELS.length - 1) {
+          state.unlockedLevel = Math.max(state.unlockedLevel, state.currentLevel + 1);
+        }
+        saveProgress();
+        this.transitionTo(
+          state.currentLevel === LEVELS.length - 1 ? "GAME_COMPLETE" : "LEVEL_COMPLETE",
+        );
+        this.audio.play("victory");
+      } else {
+        this.transitionTo("GAME_OVER");
+        this.audio.play("failure");
+      }
     }
 
     toggleMute() {
       state.muted = !state.muted;
       this.audio.setMuted(state.muted);
+      saveProgress();
+    }
+
+    setAudioVolume(volume) {
+      state.audioVolume = Math.max(0, Math.min(1, volume));
+      this.audio.setVolume(state.audioVolume);
+      saveProgress();
+    }
+
+    stopEngineSound() {
+      if (this.engineSoundActive) {
+        this.audio.setEngine(false, 0);
+        this.engineSoundActive = false;
+      }
     }
 
     render() {
       const level = this.levelManager.currentLevel;
-      const opticalScene = this.opticalScene || this.optics.getScene(level, this.vehicle);
-      const hazards = this.hazards;
-      const colliders = [
-        ...SOLID_COLLIDERS,
-        ...hazards
-          .filter((hazard) => hazard.state === "active")
-          .map((hazard) => ({
-            type: "circle",
-            x: hazard.x,
-            y: hazard.y,
-            radius: hazard.currentRadius,
-            category: "hazard",
-            id: hazard.id,
-          })),
-      ];
-      const debugData = state.debugCollisions
-        ? {
-            vehicleBounds: this.collision.getVehicleBounds(this.vehicle),
-            colliders,
-            hazards,
-          }
-        : null;
       const receiverProgress = state.receiverProgress[state.currentLevel];
+      let debugData = null;
+      if (state.debugCollisions) {
+        debugData = {
+          vehicleBounds: this.collision.getVehicleBounds(this.vehicle),
+          colliders: this.collisionList,
+          hazards: this.hazards,
+        };
+      }
       this.renderer.render(
         level,
         state.player,
         this.vehicle,
-        opticalScene,
+        this.opticalScene,
         state.elapsedTime,
         receiverProgress,
-        hazards,
+        this.hazards,
+        state.collisionFlash,
+        state.collisionFlashX,
         debugData,
       );
-      this.hud.render(
-        level,
-        state.currentLevel,
-        this.vehicle,
-        receiverProgress,
-        hazards,
-        state.levelTime,
-        state.outcome,
-        state.muted,
-      );
+
+      if (state.gameState === "PLAYING" || state.gameState === "PAUSED") {
+        this.hud.renderGameplay(
+          level,
+          state.currentLevel,
+          this.vehicle,
+          receiverProgress,
+          this.hazards,
+          state.levelTime,
+          state.muted,
+        );
+      }
+      this.hud.renderMenu(this.input.pointerPosition);
+
+      if (state.transitionAlpha < 1) {
+        this.context.save();
+        this.context.globalAlpha = 1 - state.transitionAlpha;
+        this.context.fillStyle = "#0b1518";
+        this.context.fillRect(0, 0, WIDTH, HEIGHT);
+        this.context.restore();
+      }
     }
   }
 
