@@ -23,7 +23,7 @@ body {
 }
 
 .game-shell {
-  width: min(100vw, 160vh, 1120px);
+  width: min(100vw, 115vh, 1120px);
   padding: clamp(12px, 3vw, 28px);
 }
 
