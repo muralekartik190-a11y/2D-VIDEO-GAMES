@@ -16,7 +16,12 @@
       beam: "rgba(255, 238, 172, 0.62)",
       night: false,
       sun: { x: 760, y: 142 },
-      receiver: { x: 512, y: 250, radius: 15 },
+      receiver: { x: 490, y: 250, radius: 14 },
+      bumperWalls: [
+        { type: "bumper", start: { x: 505.5, y: 301 }, end: { x: 550.5, y: 379 } },
+        { type: "bumper", start: { x: 468, y: 264 }, end: { x: 494, y: 336 } },
+        { type: "bumper", start: { x: 738, y: 292 }, end: { x: 785, y: 336 } },
+      ],
       foliage: ["#54784c", "#405f46", "#71915a"],
     },
     {
@@ -28,7 +33,12 @@
       beam: "rgba(179, 226, 242, 0.62)",
       night: true,
       sun: { x: 752, y: 135 },
-      receiver: { x: 518, y: 250, radius: 15 },
+      receiver: { x: 490, y: 250, radius: 14 },
+      bumperWalls: [
+        { type: "bumper", start: { x: 505.5, y: 301 }, end: { x: 550.5, y: 379 } },
+        { type: "bumper", start: { x: 468, y: 264 }, end: { x: 494, y: 336 } },
+        { type: "bumper", start: { x: 738, y: 292 }, end: { x: 785, y: 336 } },
+      ],
       foliage: ["#42625d", "#354b55", "#608078"],
     },
   ];
@@ -272,84 +282,150 @@
   class Optics {
     getScene(level, vehicle) {
       const source = level.sun;
-      const surfaces = [vehicle.getReflectorSurface(), ...(level.extraReflectors ?? [])];
+      const surfaces = [vehicle.getReflectorSurface(), ...level.bumperWalls, ...(level.extraReflectors ?? [])];
       const vertex = vehicle.getReflectorPoint(0, REFLECTOR_DEPTH);
       const incoming = this.normalize(this.subtract(vertex, source));
-      const trace = this.traceMultipleReflections(source, incoming, surfaces, 3);
-      const finalReflection = trace.reflections[trace.reflections.length - 1];
-      const targetDirection = finalReflection
-        ? this.normalize(this.subtract(level.receiver, finalReflection.point))
-        : { x: 0, y: 0 };
-      const alignment = finalReflection
-        ? Math.acos(Math.max(-1, Math.min(1, this.dot(trace.direction, targetDirection))))
-        : Math.PI;
-      const targetDistance = finalReflection
-        ? Math.hypot(level.receiver.x - finalReflection.point.x, level.receiver.y - finalReflection.point.y)
-        : Infinity;
-      const missDistance = finalReflection
-        ? Math.abs(this.cross(trace.direction, this.subtract(level.receiver, finalReflection.point)))
-        : Infinity;
+      const trace = this.traceMultipleReflections(source, incoming, surfaces, 6, level.receiver);
+      const bumperBounces = trace.reflections.filter((reflection) => reflection.type === "bumper").length;
+      const receiverCharged = trace.receiverHit && bumperBounces > 0;
 
       return {
         source,
         receiver: level.receiver,
         segments: trace.segments,
         reflections: trace.reflections,
-        aligned: alignment < 0.075 && targetDistance > 0 && missDistance <= level.receiver.radius,
+        bumperBounces,
+        receiverCharged,
+        aligned: receiverCharged,
         beamColor: level.beam,
       };
     }
 
-    traceMultipleReflections(origin, direction, surfaces, maxReflections = 3) {
+    traceMultipleReflections(origin, direction, surfaces, maxReflections = 6, receiver = null) {
       const segments = [];
       const reflections = [];
       let rayOrigin = origin;
       let rayDirection = this.normalize(direction);
+      let bumperBounces = 0;
 
       for (let bounce = 0; bounce < maxReflections; bounce += 1) {
         let closestHit = null;
         surfaces.forEach((surface, surfaceIndex) => {
-          if (surface.type !== "parabola") {
-            return;
-          }
-          const hit = this.intersectParabola(rayOrigin, rayDirection, surface);
+          const hit = this.intersectSurface(rayOrigin, rayDirection, surface);
           if (hit && (!closestHit || hit.distance < closestHit.distance)) {
             closestHit = { ...hit, surfaceIndex };
           }
         });
 
-        if (!closestHit) {
-          segments.push({
-            start: rayOrigin,
-            end: this.add(rayOrigin, this.scale(rayDirection, 1200)),
-            reflected: reflections.length > 0,
-          });
-          return { segments, reflections, direction: rayDirection };
-        }
-
+        const maxDistance = closestHit ? closestHit.distance : 1200;
+        const receiverHit = receiver
+          ? this.intersectReceiver(rayOrigin, rayDirection, maxDistance, receiver)
+          : null;
+        const segmentEnd = receiverHit && bumperBounces > 0
+          ? receiverHit.point
+          : closestHit
+            ? closestHit.point
+            : this.add(rayOrigin, this.scale(rayDirection, maxDistance));
         segments.push({
           start: rayOrigin,
-          end: closestHit.point,
+          end: segmentEnd,
           reflected: reflections.length > 0,
+          bumperBounces,
         });
+
+        if (receiverHit && bumperBounces > 0) {
+          return { segments, reflections, direction: rayDirection, receiverHit: true };
+        }
+        if (!closestHit) {
+          return { segments, reflections, direction: rayDirection, receiverHit: false };
+        }
+
         const outgoing = this.reflect(rayDirection, closestHit.normal);
+        const surface = surfaces[closestHit.surfaceIndex];
         reflections.push({
           point: closestHit.point,
           normal: closestHit.normal,
           incoming: rayDirection,
           outgoing,
           surfaceIndex: closestHit.surfaceIndex,
+          type: surface.type,
         });
+        if (surface.type === "bumper") {
+          bumperBounces += 1;
+        }
         rayOrigin = this.add(closestHit.point, this.scale(outgoing, 0.01));
         rayDirection = outgoing;
       }
 
+      const receiverHit = receiver ? this.intersectReceiver(rayOrigin, rayDirection, 1200, receiver) : null;
       segments.push({
         start: rayOrigin,
-        end: this.add(rayOrigin, this.scale(rayDirection, 1200)),
+        end: receiverHit && bumperBounces > 0
+          ? receiverHit.point
+          : this.add(rayOrigin, this.scale(rayDirection, 1200)),
         reflected: reflections.length > 0,
+        bumperBounces,
       });
-      return { segments, reflections, direction: rayDirection };
+      return {
+        segments,
+        reflections,
+        direction: rayDirection,
+        receiverHit: Boolean(receiverHit && bumperBounces > 0),
+      };
+    }
+
+    intersectSurface(origin, direction, surface) {
+      if (surface.type === "parabola") {
+        return this.intersectParabola(origin, direction, surface);
+      }
+      if (surface.type === "bumper") {
+        return this.intersectSegment(origin, direction, surface);
+      }
+      return null;
+    }
+
+    intersectSegment(origin, direction, segment) {
+      const wallDirection = this.subtract(segment.end, segment.start);
+      const offset = this.subtract(segment.start, origin);
+      const denominator = this.cross(direction, wallDirection);
+      if (Math.abs(denominator) < 1e-8) {
+        return null;
+      }
+
+      const distance = this.cross(offset, wallDirection) / denominator;
+      const wallPosition = this.cross(offset, direction) / denominator;
+      if (distance <= 0.01 || wallPosition < 0 || wallPosition > 1) {
+        return null;
+      }
+      return {
+        distance,
+        point: this.add(origin, this.scale(direction, distance)),
+        normal: this.normalize({ x: -wallDirection.y, y: wallDirection.x }),
+      };
+    }
+
+    intersectReceiver(origin, direction, maxDistance, receiver) {
+      const toReceiver = this.subtract(receiver, origin);
+      const projection = this.dot(toReceiver, direction);
+      if (projection < 0 || projection > maxDistance) {
+        return null;
+      }
+      const closestPoint = this.add(origin, this.scale(direction, projection));
+      const perpendicularDistance = Math.hypot(receiver.x - closestPoint.x, receiver.y - closestPoint.y);
+      if (perpendicularDistance > receiver.radius) {
+        return null;
+      }
+      const entryDistance = Math.max(
+        0,
+        projection - Math.sqrt(receiver.radius * receiver.radius - perpendicularDistance * perpendicularDistance),
+      );
+      if (entryDistance > maxDistance) {
+        return null;
+      }
+      return {
+        distance: entryDistance,
+        point: this.add(origin, this.scale(direction, entryDistance)),
+      };
     }
 
     intersectParabola(origin, direction, surface) {
@@ -566,7 +642,9 @@
       this.drawBonsai(level, { x: 790, y: 351, scale: 0.98, lean: 1 });
       this.drawBonsai(level, { x: 504, y: 411, scale: 0.63, lean: -1 });
       this.drawGardenDetails(level, elapsedTime);
+      this.drawBumperWalls(level, elapsedTime, level.accent);
       this.drawBeam(scene);
+      this.drawWallImpacts(scene, elapsedTime, level.accent);
       this.drawReceiver(scene, elapsedTime, level.accent);
       this.drawVehicle(vehicle, level);
       this.drawPlayer(player);
@@ -704,6 +782,47 @@
       context.fillRect(glintX - 40, glintY - 40, 80, 80);
     }
 
+    drawBumperWalls(level, elapsedTime, accent) {
+      const context = this.context;
+      level.bumperWalls.forEach((wall, index) => {
+        const gradient = context.createLinearGradient(wall.start.x, wall.start.y, wall.end.x, wall.end.y);
+        gradient.addColorStop(0, "#78847a");
+        gradient.addColorStop(0.48, accent);
+        gradient.addColorStop(1, "#66746f");
+
+        context.save();
+        context.lineCap = "round";
+        context.shadowColor = accent;
+        context.shadowBlur = 10;
+        context.strokeStyle = "rgba(12, 24, 25, 0.86)";
+        context.lineWidth = 12;
+        context.beginPath();
+        context.moveTo(wall.start.x, wall.start.y);
+        context.lineTo(wall.end.x, wall.end.y);
+        context.stroke();
+        context.strokeStyle = gradient;
+        context.lineWidth = 7;
+        context.stroke();
+        context.shadowBlur = 0;
+        context.strokeStyle = "rgba(255, 255, 235, 0.72)";
+        context.lineWidth = 1.2;
+        context.beginPath();
+        context.moveTo(wall.start.x, wall.start.y);
+        context.lineTo(wall.end.x, wall.end.y);
+        context.stroke();
+
+        const shimmer = (elapsedTime * 0.38 + index * 0.31) % 1;
+        const glintX = wall.start.x + (wall.end.x - wall.start.x) * shimmer;
+        const glintY = wall.start.y + (wall.end.y - wall.start.y) * shimmer;
+        context.fillStyle = "#fff6ca";
+        context.globalAlpha = 0.35 + Math.sin(elapsedTime * 3 + index) * 0.15;
+        context.beginPath();
+        context.arc(glintX, glintY, 2, 0, Math.PI * 2);
+        context.fill();
+        context.restore();
+      });
+    }
+
     drawBeam(scene) {
       const context = this.context;
       context.save();
@@ -713,23 +832,51 @@
       context.lineCap = "round";
 
       scene.segments.forEach((segment) => {
+        const hasBounced = segment.bumperBounces > 0;
         context.beginPath();
         context.moveTo(segment.start.x, segment.start.y);
         context.lineTo(segment.end.x, segment.end.y);
         context.strokeStyle = scene.beamColor;
-        context.globalAlpha = segment.reflected ? (scene.aligned ? 1 : 0.72) : 0.68;
-        context.lineWidth = segment.reflected && scene.aligned ? 3 : 2;
+        context.globalAlpha = hasBounced ? (scene.aligned ? 1 : 0.86) : 0.64;
+        context.lineWidth = hasBounced ? (scene.aligned ? 3 : 2.5) : 1.8;
         context.shadowColor = scene.beamColor;
-        context.shadowBlur = segment.reflected ? (scene.aligned ? 20 : 11) : 8;
+        context.shadowBlur = hasBounced ? (scene.aligned ? 20 : 13) : 8;
         context.stroke();
 
         context.shadowBlur = 0;
-        context.globalAlpha *= segment.reflected ? 0.8 : 0.55;
+        context.globalAlpha *= hasBounced ? 0.9 : 0.55;
         context.strokeStyle = "#fff4c4";
         context.lineWidth = 0.8;
         context.stroke();
       });
       context.restore();
+    }
+
+    drawWallImpacts(scene, elapsedTime, accent) {
+      const context = this.context;
+      scene.reflections.forEach((reflection, index) => {
+        if (reflection.type !== "bumper") {
+          return;
+        }
+        const pulse = (Math.sin(elapsedTime * 8 + index * 1.7) + 1) * 0.5;
+        const { x, y } = reflection.point;
+        context.save();
+        context.globalAlpha = 0.22 + pulse * 0.25;
+        context.fillStyle = accent;
+        context.shadowColor = accent;
+        context.shadowBlur = 12;
+        context.beginPath();
+        context.arc(x, y, 4 + pulse * 2, 0, Math.PI * 2);
+        context.fill();
+        context.globalAlpha = 0.65 + pulse * 0.3;
+        context.shadowBlur = 0;
+        context.strokeStyle = "#fff7d4";
+        context.lineWidth = 1;
+        context.beginPath();
+        context.arc(x, y, 2 + pulse * 1.5, 0, Math.PI * 2);
+        context.stroke();
+        context.restore();
+      });
     }
 
     drawReceiver(scene, elapsedTime, accent) {
@@ -1170,8 +1317,12 @@
       context.fillStyle = "#e2dba9";
       context.textAlign = "right";
       context.fillText(`LEVEL ${levelIndex + 1} / ${LEVELS.length}   ·   PRESS 1 OR 2`, 936, 40);
-      context.fillStyle = scene.aligned ? "#f4d988" : "#b8cdb5";
-      context.fillText(scene.aligned ? "BEAM ALIGNED" : "AIM BEAM AT THE TARGET", 936, 59);
+      context.fillStyle = scene.receiverCharged ? "#f4d988" : "#b8cdb5";
+      context.fillText(
+        scene.receiverCharged ? "RECEIVER CHARGED" : "BOUNCE BEAM OFF A WALL",
+        936,
+        59,
+      );
       context.restore();
     }
   }
