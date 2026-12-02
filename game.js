@@ -14,7 +14,6 @@
       beam: "rgba(255, 238, 172, 0.2)",
       night: false,
       sun: { x: 760, y: 142 },
-      mirror: { x: 628, y: 326, rotation: -0.3 },
       foliage: ["#54784c", "#405f46", "#71915a"],
     },
     {
@@ -26,7 +25,6 @@
       beam: "rgba(179, 226, 242, 0.2)",
       night: true,
       sun: { x: 752, y: 135 },
-      mirror: { x: 622, y: 324, rotation: 0.34 },
       foliage: ["#42625d", "#354b55", "#608078"],
     },
   ];
@@ -44,27 +42,54 @@
       velocityX: 0,
       velocityY: 0,
     },
+    vehicle: {
+      position: { x: 622, y: 449 },
+      velocity: { x: 0, y: 0 },
+      acceleration: { x: 0, y: 0 },
+      rotation: 0,
+      wheelRotation: 0,
+      reflectorRotation: 0.22,
+      targetReflectorRotation: 0.22,
+      reflectorPivot: { x: 13, y: -31 },
+    },
   };
 
   class Input {
     constructor() {
       this.pressed = new Set();
+      this.held = new Set();
       this.onKeyDown = this.onKeyDown.bind(this);
+      this.onKeyUp = this.onKeyUp.bind(this);
       window.addEventListener("keydown", this.onKeyDown);
-      window.addEventListener("blur", () => this.pressed.clear());
+      window.addEventListener("keyup", this.onKeyUp);
+      window.addEventListener("blur", () => {
+        this.pressed.clear();
+        this.held.clear();
+      });
     }
 
     onKeyDown(event) {
-      if (event.code === "Digit1" || event.code === "Digit2") {
+      if (event.code === "Digit1" || event.code === "Digit2" || event.code.startsWith("Arrow")) {
         event.preventDefault();
-        this.pressed.add(event.code);
+        if (!this.held.has(event.code)) {
+          this.pressed.add(event.code);
+          this.held.add(event.code);
+        }
       }
+    }
+
+    onKeyUp(event) {
+      this.held.delete(event.code);
     }
 
     consumePressed() {
       const pressed = this.pressed;
       this.pressed = new Set();
       return pressed;
+    }
+
+    isDown(code) {
+      return this.held.has(code);
     }
   }
 
@@ -83,18 +108,61 @@
     }
   }
 
+  class Vehicle {
+    constructor(vehicleState) {
+      this.state = vehicleState;
+    }
+
+    getPivotPosition() {
+      const { position, rotation, reflectorPivot } = this.state;
+      const cos = Math.cos(rotation);
+      const sin = Math.sin(rotation);
+      return {
+        x: position.x + reflectorPivot.x * cos - reflectorPivot.y * sin,
+        y: position.y + reflectorPivot.x * sin + reflectorPivot.y * cos,
+      };
+    }
+  }
+
   class Physics {
     update(player, deltaTime) {
       player.x += player.velocityX * deltaTime;
       player.y += player.velocityY * deltaTime;
     }
+
+    updateVehicle(vehicle, input, deltaTime) {
+      const { position, velocity, acceleration } = vehicle.state;
+      const drive = Number(input.isDown("ArrowRight")) - Number(input.isDown("ArrowLeft"));
+      const aim = Number(input.isDown("ArrowDown")) - Number(input.isDown("ArrowUp"));
+
+      acceleration.x = drive * 390;
+      acceleration.y = 0;
+      velocity.x += acceleration.x * deltaTime;
+      velocity.x *= Math.exp(-2.1 * deltaTime);
+      velocity.x = Math.max(-132, Math.min(132, velocity.x));
+      velocity.y += acceleration.y * deltaTime;
+      position.x = Math.max(100, Math.min(WIDTH - 100, position.x + velocity.x * deltaTime));
+      position.y += velocity.y * deltaTime;
+
+      const targetRotation = Math.max(-0.1, Math.min(0.1, -acceleration.x * 0.00016 - velocity.x * 0.00045));
+      vehicle.state.rotation += (targetRotation - vehicle.state.rotation) * Math.min(1, deltaTime * 7);
+      vehicle.state.wheelRotation += (velocity.x / 14) * deltaTime;
+
+      vehicle.state.targetReflectorRotation = Math.max(
+        -0.8,
+        Math.min(0.8, vehicle.state.targetReflectorRotation + aim * deltaTime * 1.15),
+      );
+      vehicle.state.reflectorRotation +=
+        (vehicle.state.targetReflectorRotation - vehicle.state.reflectorRotation) *
+        Math.min(1, deltaTime * 8);
+    }
   }
 
   class Optics {
-    getScene(level) {
+    getScene(level, vehicle) {
       return {
         source: level.sun,
-        mirror: level.mirror,
+        target: vehicle.getPivotPosition(),
         beamColor: level.beam,
       };
     }
@@ -133,9 +201,9 @@
       this.optics = optics;
     }
 
-    render(level, player, elapsedTime) {
+    render(level, player, vehicle, elapsedTime) {
       const context = this.context;
-      const scene = this.optics.getScene(level);
+      const scene = this.optics.getScene(level, vehicle);
       const sky = context.createLinearGradient(0, 0, 0, HEIGHT);
       sky.addColorStop(0, level.sky[0]);
       sky.addColorStop(1, level.sky[1]);
@@ -153,7 +221,7 @@
       this.drawBonsai(level, { x: 790, y: 351, scale: 0.98, lean: 1 });
       this.drawBonsai(level, { x: 504, y: 411, scale: 0.63, lean: -1 });
       this.drawGardenDetails(level, elapsedTime);
-      this.drawMirror(scene.mirror, level.accent);
+      this.drawVehicle(vehicle, level);
       this.drawPlayer(player);
       this.drawFireflies(level, elapsedTime);
     }
@@ -291,13 +359,20 @@
 
     drawBeam(scene) {
       const context = this.context;
+      const dx = scene.target.x - scene.source.x;
+      const dy = scene.target.y - scene.source.y;
+      const length = Math.hypot(dx, dy) || 1;
+      const normalX = -dy / length;
+      const normalY = dx / length;
+      const sourceWidth = 3;
+      const targetWidth = 20;
       context.save();
       context.fillStyle = scene.beamColor;
       context.beginPath();
-      context.moveTo(scene.source.x - 12, scene.source.y + 16);
-      context.lineTo(scene.mirror.x - 132, scene.mirror.y + 74);
-      context.lineTo(scene.mirror.x + 98, scene.mirror.y + 106);
-      context.lineTo(scene.source.x + 14, scene.source.y + 19);
+      context.moveTo(scene.source.x + normalX * sourceWidth, scene.source.y + normalY * sourceWidth);
+      context.lineTo(scene.target.x + normalX * targetWidth, scene.target.y + normalY * targetWidth);
+      context.lineTo(scene.target.x - normalX * targetWidth, scene.target.y - normalY * targetWidth);
+      context.lineTo(scene.source.x - normalX * sourceWidth, scene.source.y - normalY * sourceWidth);
       context.closePath();
       context.fill();
       context.restore();
@@ -498,18 +573,160 @@
       context.restore();
     }
 
-    drawMirror(mirror, accent) {
+    drawVehicle(vehicle, level) {
       const context = this.context;
+      const model = vehicle.state;
       context.save();
-      context.translate(mirror.x, mirror.y);
-      context.rotate(mirror.rotation);
-      context.fillStyle = "rgba(192, 230, 226, 0.8)";
-      context.strokeStyle = accent;
-      context.lineWidth = 5;
+      context.translate(model.position.x, model.position.y);
+      context.rotate(model.rotation);
+
+      context.fillStyle = "rgba(10, 19, 17, 0.28)";
       context.beginPath();
-      context.roundRect(-5, -63, 10, 126, 5);
+      context.ellipse(0, 27, 73, 9, 0, 0, Math.PI * 2);
+      context.fill();
+
+      this.drawVehicleWheel(-43, 17, model.wheelRotation);
+      this.drawVehicleWheel(43, 17, model.wheelRotation);
+
+      context.strokeStyle = "#b49a65";
+      context.lineWidth = 4;
+      context.lineCap = "round";
+      context.beginPath();
+      context.moveTo(-44, 13);
+      context.lineTo(-34, -4);
+      context.lineTo(39, -4);
+      context.lineTo(46, 13);
+      context.stroke();
+
+      context.fillStyle = "#25383a";
+      context.strokeStyle = "#d1b877";
+      context.lineWidth = 2;
+      context.beginPath();
+      context.roundRect(-62, -10, 124, 22, 7);
       context.fill();
       context.stroke();
+
+      context.fillStyle = "#385451";
+      context.beginPath();
+      context.roundRect(-52, -17, 45, 10, 3);
+      context.fill();
+      context.strokeStyle = "rgba(176, 222, 209, 0.72)";
+      context.lineWidth = 1;
+      for (let index = 0; index < 4; index += 1) {
+        const x = -44 + index * 9;
+        context.beginPath();
+        context.moveTo(x, -16);
+        context.lineTo(x - 3, -8);
+        context.stroke();
+      }
+
+      context.fillStyle = "#b98648";
+      context.fillRect(-61, -2, 5, 6);
+      context.fillRect(56, -2, 5, 6);
+      context.fillStyle = level.accent;
+      context.globalAlpha = 0.9;
+      context.beginPath();
+      context.arc(-58.5, 1, 1.4, 0, Math.PI * 2);
+      context.arc(58.5, 1, 1.4, 0, Math.PI * 2);
+      context.fill();
+      context.globalAlpha = 1;
+
+      context.strokeStyle = "#c69b58";
+      context.lineWidth = 4;
+      context.beginPath();
+      context.moveTo(5, -8);
+      context.lineTo(13, -31);
+      context.stroke();
+      context.strokeStyle = "rgba(244, 224, 172, 0.7)";
+      context.lineWidth = 1;
+      context.beginPath();
+      context.moveTo(5, -9);
+      context.lineTo(13, -30);
+      context.stroke();
+
+      context.save();
+      context.translate(model.reflectorPivot.x, model.reflectorPivot.y);
+      context.rotate(model.reflectorRotation);
+      const dishGradient = context.createLinearGradient(0, 0, 0, 29);
+      dishGradient.addColorStop(0, "#e5e3c9");
+      dishGradient.addColorStop(0.45, "#9ac1ba");
+      dishGradient.addColorStop(1, "#527c7e");
+      context.fillStyle = dishGradient;
+      context.strokeStyle = "#e8d59b";
+      context.lineWidth = 2;
+      context.beginPath();
+      context.moveTo(-41, 0);
+      context.quadraticCurveTo(0, 31, 41, 0);
+      context.quadraticCurveTo(0, 25, -41, 0);
+      context.closePath();
+      context.fill();
+      context.stroke();
+
+      context.strokeStyle = "rgba(250, 249, 221, 0.8)";
+      context.lineWidth = 1.4;
+      context.beginPath();
+      context.moveTo(-36, -1);
+      context.quadraticCurveTo(0, 27, 36, -1);
+      context.stroke();
+
+      context.strokeStyle = "#c99b54";
+      context.lineWidth = 2;
+      context.beginPath();
+      context.moveTo(0, 5);
+      context.lineTo(0, 18);
+      context.stroke();
+      context.fillStyle = level.accent;
+      context.shadowColor = level.accent;
+      context.shadowBlur = 12;
+      context.beginPath();
+      context.arc(0, 17, 4, 0, Math.PI * 2);
+      context.fill();
+      context.restore();
+
+      context.fillStyle = "#e0c779";
+      context.strokeStyle = "#453d2d";
+      context.lineWidth = 2;
+      context.beginPath();
+      context.arc(model.reflectorPivot.x, model.reflectorPivot.y, 6.5, 0, Math.PI * 2);
+      context.fill();
+      context.stroke();
+      context.fillStyle = "#fff1bd";
+      context.beginPath();
+      context.arc(model.reflectorPivot.x, model.reflectorPivot.y, 2.2, 0, Math.PI * 2);
+      context.fill();
+
+      context.restore();
+    }
+
+    drawVehicleWheel(x, y, rotation) {
+      const context = this.context;
+      context.save();
+      context.translate(x, y);
+      context.rotate(rotation);
+      context.fillStyle = "#182325";
+      context.strokeStyle = "#bbc0aa";
+      context.lineWidth = 2;
+      context.beginPath();
+      context.arc(0, 0, 15, 0, Math.PI * 2);
+      context.fill();
+      context.stroke();
+      context.fillStyle = "#899485";
+      context.beginPath();
+      context.arc(0, 0, 8, 0, Math.PI * 2);
+      context.fill();
+      context.strokeStyle = "#e5d6a5";
+      context.lineWidth = 1.5;
+      for (let spoke = 0; spoke < 6; spoke += 1) {
+        const angle = (spoke / 6) * Math.PI * 2;
+        context.beginPath();
+        context.moveTo(Math.cos(angle) * 3, Math.sin(angle) * 3);
+        context.lineTo(Math.cos(angle) * 7, Math.sin(angle) * 7);
+        context.stroke();
+      }
+      context.fillStyle = "#263739";
+      context.beginPath();
+      context.arc(0, 0, 2.5, 0, Math.PI * 2);
+      context.fill();
       context.restore();
     }
 
@@ -551,7 +768,7 @@
       context.save();
       context.fillStyle = "rgba(13, 26, 30, 0.72)";
       context.beginPath();
-      context.roundRect(24, 22, 322, 92, 14);
+      context.roundRect(24, 22, 356, 116, 14);
       context.fill();
       context.fillStyle = "#f3efd8";
       context.font = "600 21px Trebuchet MS, sans-serif";
@@ -559,6 +776,9 @@
       context.fillStyle = "#b8cdb5";
       context.font = "14px Trebuchet MS, sans-serif";
       context.fillText(level.subtitle, 44, 83);
+      context.fillStyle = "#e2dba9";
+      context.font = "12px Trebuchet MS, sans-serif";
+      context.fillText("← / → DRIVE     ↑ / ↓ AIM REFLECTOR", 44, 111);
       context.fillStyle = "#e2dba9";
       context.textAlign = "right";
       context.fillText(`LEVEL ${levelIndex + 1} / ${LEVELS.length}   ·   PRESS 1 OR 2`, 936, 40);
@@ -572,6 +792,7 @@
       this.context = canvas.getContext("2d");
       this.input = new Input();
       this.player = new Player(state.player);
+      this.vehicle = new Vehicle(state.vehicle);
       this.physics = new Physics();
       this.optics = new Optics();
       this.levelManager = new LevelManager();
@@ -609,11 +830,12 @@
       if (pressed.has("Digit2")) this.levelManager.selectLevel(1);
 
       this.physics.update(state.player, deltaTime);
+      this.physics.updateVehicle(this.vehicle, this.input, deltaTime);
     }
 
     render() {
       const level = this.levelManager.currentLevel;
-      this.renderer.render(level, state.player, state.elapsedTime);
+      this.renderer.render(level, state.player, this.vehicle, state.elapsedTime);
       this.hud.render(level, state.currentLevel);
     }
   }

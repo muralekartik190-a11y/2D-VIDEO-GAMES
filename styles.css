@@ -80,3 +80,18 @@ canvas {
     text-align: left;
   }
 }
+
+@media (max-height: 520px) {
+  .game-shell {
+    padding-top: 8px;
+    padding-bottom: 8px;
+  }
+
+  .game-heading {
+    margin-bottom: 8px;
+  }
+
+  .page-note {
+    margin-top: 6px;
+  }
+}
