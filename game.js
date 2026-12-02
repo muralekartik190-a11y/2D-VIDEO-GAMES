@@ -8,18 +8,22 @@
 
   const LEVELS = [
     {
-      name: "Sunlit Canopy",
-      subtitle: "A warm glade, just waking up.",
+      name: "Guided Starter Terrace",
+      subtitle: "Learn to turn sunlight into a reflected path.",
       sky: ["#203e42", "#83a875"],
       ground: "#334e3e",
       accent: "#f4d988",
       beam: "rgba(255, 238, 172, 0.62)",
       night: false,
+      timeLimit: null,
+      tutorial: [
+        "1  Drive gently with W / S or the arrow keys.",
+        "2  Move the mouse to aim the reflector at the receiver.",
+        "3  Let sunlight rebound from a gold wall to charge the node.",
+      ],
       sun: { x: 760, y: 142 },
       receivers: [
-        { id: "sunwell", x: 490, y: 250, radius: 14, chargeRate: 28 },
-        { id: "west-bloom", x: 276, y: 274, radius: 13, chargeRate: 25 },
-        { id: "east-bloom", x: 818, y: 264, radius: 13, chargeRate: 25 },
+        { id: "sunwell", label: "Sunwell", x: 490, y: 250, radius: 14, chargeRate: 28 },
       ],
       bumperWalls: [
         { type: "bumper", start: { x: 505.5, y: 301 }, end: { x: 550.5, y: 379 } },
@@ -34,31 +38,40 @@
       foliage: ["#54784c", "#405f46", "#71915a"],
     },
     {
-      name: "Moonlit Glasshouse",
-      subtitle: "A quiet greenhouse beneath the stars.",
+      name: "Overgrowth Challenge",
+      subtitle: "Route every beam before the terrace closes in.",
       sky: ["#171e3c", "#465875"],
       ground: "#34434b",
       accent: "#c5e8e4",
       beam: "rgba(179, 226, 242, 0.62)",
       night: true,
+      timeLimit: 150,
+      tutorial: [
+        "Route the beam through angled bumpers to charge every node.",
+        "Warning knots become solid while glowing; move clear before they erupt.",
+      ],
       sun: { x: 752, y: 135 },
       receivers: [
-        { id: "moonwell", x: 490, y: 250, radius: 14, chargeRate: 28 },
-        { id: "west-bloom", x: 276, y: 274, radius: 13, chargeRate: 25 },
-        { id: "east-bloom", x: 818, y: 264, radius: 13, chargeRate: 25 },
+        { id: "moonwell", label: "Moonwell", x: 490, y: 250, radius: 14, chargeRate: 24 },
+        { id: "west-bloom", label: "West bloom", x: 276, y: 274, radius: 13, chargeRate: 21 },
+        { id: "east-bloom", label: "East bloom", x: 520, y: 340, radius: 14, chargeRate: 21 },
       ],
       bumperWalls: [
         { type: "bumper", start: { x: 505.5, y: 301 }, end: { x: 550.5, y: 379 } },
         { type: "bumper", start: { x: 468, y: 264 }, end: { x: 494, y: 336 } },
         { type: "bumper", start: { x: 738, y: 292 }, end: { x: 785, y: 336 } },
+        { type: "bumper", start: { x: 560, y: 355 }, end: { x: 594, y: 320 } },
+        { type: "bumper", start: { x: 610, y: 380 }, end: { x: 650, y: 345 } },
+        { type: "bumper", start: { x: 350, y: 390 }, end: { x: 380, y: 350 } },
+        { type: "bumper", start: { x: 570, y: 275 }, end: { x: 610, y: 245 } },
       ],
       beamBlockers: [
         { type: "blocker", start: { x: 150, y: 254 }, end: { x: 216, y: 280 } },
         { type: "blocker", start: { x: 859, y: 286 }, end: { x: 919, y: 254 } },
       ],
       hazards: [
-        { id: "knot-west", x: 500, y: 449, radius: 15, period: 14, activeDuration: 3, warningDuration: 3, phaseOffset: 11 },
-        { id: "knot-east", x: 700, y: 449, radius: 15, period: 14, activeDuration: 3, warningDuration: 3, phaseOffset: 5 },
+        { id: "knot-west", x: 430, y: 449, radius: 15, period: 14, activeDuration: 3, warningDuration: 3, phaseOffset: 11 },
+        { id: "knot-east", x: 720, y: 449, radius: 15, period: 14, activeDuration: 3, warningDuration: 3, phaseOffset: 5 },
       ],
       foliage: ["#42625d", "#354b55", "#608078"],
     },
@@ -67,9 +80,12 @@
   const state = {
     running: false,
     elapsedTime: 0,
+    levelTime: 0,
     deltaTime: 0,
     currentLevel: 0,
     gameOver: false,
+    outcome: "playing",
+    muted: false,
     debugCollisions: false,
     receiverProgress: LEVELS.map((level) =>
       level.receivers.map((receiver) => ({
@@ -98,8 +114,8 @@
       suspensionOffset: 0,
       suspensionVelocity: 0,
       movementBob: 0,
-      reflectorRotation: 0.22,
-      targetReflectorRotation: 0.22,
+      reflectorRotation: 0,
+      targetReflectorRotation: 0,
       reflectorLocked: false,
       reflectorPivot: { x: 13, y: -31 },
     },
@@ -119,6 +135,7 @@
     "Digit1",
     "Digit2",
     "F3",
+    "KeyM",
   ]);
   const TERRACE_BOUNDS = { left: 38, right: 922 };
   const SOLID_COLLIDERS = [
@@ -133,17 +150,13 @@
       this.pressed = new Set();
       this.held = new Set();
       this.pointerPosition = null;
+      this.updatePointerPosition = this.updatePointerPosition.bind(this);
       this.onKeyDown = this.onKeyDown.bind(this);
       this.onKeyUp = this.onKeyUp.bind(this);
       window.addEventListener("keydown", this.onKeyDown);
       window.addEventListener("keyup", this.onKeyUp);
-      canvas.addEventListener("pointermove", (event) => {
-        const bounds = canvas.getBoundingClientRect();
-        this.pointerPosition = {
-          x: ((event.clientX - bounds.left) / bounds.width) * WIDTH,
-          y: ((event.clientY - bounds.top) / bounds.height) * HEIGHT,
-        };
-      });
+      canvas.addEventListener("pointermove", this.updatePointerPosition);
+      canvas.addEventListener("pointerdown", this.updatePointerPosition);
       window.addEventListener("blur", () => {
         this.pressed.clear();
         this.held.clear();
@@ -174,6 +187,115 @@
 
     isDown(code) {
       return this.held.has(code);
+    }
+
+    updatePointerPosition(event) {
+      const bounds = event.currentTarget.getBoundingClientRect();
+      this.pointerPosition = {
+        x: ((event.clientX - bounds.left) / bounds.width) * WIDTH,
+        y: ((event.clientY - bounds.top) / bounds.height) * HEIGHT,
+      };
+    }
+  }
+
+  class AudioSystem {
+    constructor() {
+      this.context = null;
+      this.masterGain = null;
+      this.engineOscillator = null;
+      this.engineGain = null;
+      this.muted = false;
+    }
+
+    ensureContext() {
+      if (this.context) {
+        return this.context;
+      }
+      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+      if (!AudioContextClass) {
+        return null;
+      }
+      this.context = new AudioContextClass();
+      this.masterGain = this.context.createGain();
+      this.masterGain.gain.value = this.muted ? 0 : 0.72;
+      this.masterGain.connect(this.context.destination);
+      return this.context;
+    }
+
+    tone(frequency, duration, waveform = "sine", volume = 0.09, delay = 0) {
+      const context = this.ensureContext();
+      if (!context) {
+        return;
+      }
+      if (context.state === "suspended") {
+        context.resume();
+      }
+      const start = context.currentTime + delay;
+      const oscillator = context.createOscillator();
+      const gain = context.createGain();
+      oscillator.type = waveform;
+      oscillator.frequency.setValueAtTime(frequency, start);
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.exponentialRampToValueAtTime(volume, start + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + duration);
+      oscillator.connect(gain);
+      gain.connect(this.masterGain);
+      oscillator.start(start);
+      oscillator.stop(start + duration + 0.02);
+    }
+
+    play(effect) {
+      const patterns = {
+        reflector: [[720, 0.045, "triangle", 0.035]],
+        reflection: [[390, 0.07, "triangle", 0.055], [560, 0.055, "sine", 0.035, 0.04]],
+        charge: [[880, 0.04, "sine", 0.025]],
+        activation: [[659, 0.12, "sine", 0.07], [988, 0.18, "sine", 0.06, 0.1]],
+        warning: [[220, 0.16, "square", 0.035]],
+        failure: [[220, 0.22, "triangle", 0.07], [146, 0.34, "sine", 0.07, 0.18]],
+        victory: [[523, 0.14, "sine", 0.065], [659, 0.14, "sine", 0.065, 0.13], [784, 0.14, "sine", 0.065, 0.26], [1047, 0.3, "sine", 0.07, 0.39]],
+      };
+      const notes = patterns[effect];
+      if (!notes) {
+        throw new Error(`Unknown audio effect "${effect}".`);
+      }
+      notes.forEach(([frequency, duration, waveform, volume, delay]) => {
+        this.tone(frequency, duration, waveform, volume, delay || 0);
+      });
+    }
+
+    setEngine(active, speed) {
+      if (!active && !this.engineOscillator) {
+        return;
+      }
+      const context = this.ensureContext();
+      if (!context) {
+        return;
+      }
+      if (active && !this.engineOscillator) {
+        this.engineOscillator = context.createOscillator();
+        this.engineGain = context.createGain();
+        this.engineOscillator.type = "sawtooth";
+        this.engineOscillator.frequency.value = 76;
+        this.engineGain.gain.value = 0.0001;
+        this.engineOscillator.connect(this.engineGain);
+        this.engineGain.connect(this.masterGain);
+        this.engineOscillator.start();
+      }
+      if (this.engineGain) {
+        const now = context.currentTime;
+        this.engineGain.gain.setTargetAtTime(active ? 0.018 : 0.0001, now, 0.09);
+        if (active) {
+          this.engineOscillator.frequency.setTargetAtTime(72 + Math.min(speed, MAX_VEHICLE_SPEED) * 0.22, now, 0.12);
+        }
+      }
+    }
+
+    setMuted(muted) {
+      this.muted = muted;
+      const context = this.ensureContext();
+      if (context && this.masterGain) {
+        this.masterGain.gain.setTargetAtTime(muted ? 0 : 0.72, context.currentTime, 0.03);
+      }
     }
   }
 
@@ -242,7 +364,7 @@
       const pointerAngle = Math.atan2(pointerPosition.y - pivot.y, pointerPosition.x - pivot.x);
       const rawTargetAngle = pointerAngle + Math.PI / 2 - this.state.rotation;
       const targetAngle = Math.atan2(Math.sin(rawTargetAngle), Math.cos(rawTargetAngle));
-      this.state.targetReflectorRotation = Math.max(-0.8, Math.min(0.8, targetAngle));
+      this.state.targetReflectorRotation = Math.max(-0.8, Math.min(0.8, targetAngle + 0.55));
     }
   }
 
@@ -640,12 +762,21 @@
 
     reset() {
       this.levelTimes.fill(0);
-      this.runtime.forEach((hazards) => {
-        hazards.forEach((hazard) => {
-          hazard.state = "inactive";
-          hazard.growth = 0.45;
-          hazard.warningProgress = 0;
-        });
+      this.runtime.forEach((_, index) => {
+        this.resetLevel(index);
+      });
+    }
+
+    resetLevel(levelIndex) {
+      this.levelTimes[levelIndex] = 0;
+      const hazards = this.runtime[levelIndex];
+      if (!hazards) {
+        return;
+      }
+      hazards.forEach((hazard) => {
+        hazard.state = "inactive";
+        hazard.growth = 0.45;
+        hazard.warningProgress = 0;
       });
     }
   }
@@ -887,6 +1018,7 @@
       this.drawAtmosphere(level, elapsedTime);
       this.drawHills(level);
       this.drawSun(scene.source, level.accent, level.night);
+      this.drawSunParticles(scene.source, level.accent, elapsedTime);
       this.drawDistantGarden(level, elapsedTime);
       this.drawTerraces(level);
       this.drawBonsai(level, { x: 181, y: 359, scale: 0.83, lean: -1 });
@@ -990,6 +1122,26 @@
         context.beginPath();
         context.arc(source.x, source.y, 42, 0, Math.PI * 2);
         context.stroke();
+      }
+      context.restore();
+    }
+
+    drawSunParticles(source, color, elapsedTime) {
+      const context = this.context;
+      context.save();
+      for (let index = 0; index < 12; index += 1) {
+        const phase = elapsedTime * (0.28 + (index % 4) * 0.035) + index * 0.53;
+        const orbit = 35 + (index % 4) * 11;
+        const x = source.x + Math.cos(phase) * orbit;
+        const y = source.y + Math.sin(phase * 0.83) * orbit * 0.54;
+        const radius = 0.8 + (index % 3) * 0.45;
+        context.globalAlpha = 0.25 + (Math.sin(phase * 2) + 1) * 0.22;
+        context.fillStyle = index % 3 === 0 ? "#fff6cf" : color;
+        context.shadowColor = color;
+        context.shadowBlur = 7;
+        context.beginPath();
+        context.arc(x, y, radius, 0, Math.PI * 2);
+        context.fill();
       }
       context.restore();
     }
@@ -1152,6 +1304,17 @@
         context.beginPath();
         context.arc(x, y, 2 + pulse * 1.5, 0, Math.PI * 2);
         context.stroke();
+        context.strokeStyle = "#fff4b6";
+        context.lineWidth = 1;
+        for (let spark = 0; spark < 4; spark += 1) {
+          const angle = elapsedTime * 2.2 + spark * Math.PI / 2 + index;
+          const inner = 5 + pulse;
+          const outer = 8 + pulse * 3;
+          context.beginPath();
+          context.moveTo(x + Math.cos(angle) * inner, y + Math.sin(angle) * inner);
+          context.lineTo(x + Math.cos(angle) * outer, y + Math.sin(angle) * outer);
+          context.stroke();
+        }
         context.restore();
       });
       scene.blockerImpacts.forEach((impact, index) => {
@@ -1716,80 +1879,162 @@
       this.context = context;
     }
 
-    render(level, levelIndex, vehicle, scene, receiverProgress, hazards, gameOver) {
+    render(level, levelIndex, vehicle, receiverProgress, hazards, levelTime, outcome, muted) {
       const context = this.context;
       context.save();
-      context.fillStyle = "rgba(13, 26, 30, 0.72)";
+      context.fillStyle = "rgba(13, 26, 30, 0.88)";
       context.beginPath();
-      context.roundRect(24, 22, 374, 143, 14);
+      context.roundRect(22, 18, 436, 160, 14);
       context.fill();
+      context.strokeStyle = "rgba(223, 218, 172, 0.18)";
+      context.lineWidth = 1;
+      context.stroke();
       context.fillStyle = "#f3efd8";
-      context.font = "600 21px Trebuchet MS, sans-serif";
-      context.fillText(level.name, 44, 58);
-      context.fillStyle = "#b8cdb5";
-      context.font = "14px Trebuchet MS, sans-serif";
-      context.fillText(level.subtitle, 44, 83);
-      context.fillStyle = "#e2dba9";
-      context.font = "11px Trebuchet MS, sans-serif";
-      context.fillText("W / ↑ THROTTLE     S / ↓ REVERSE", 44, 106);
-      context.fillText("A / ←, D / → STEER     MOUSE: AIM DISH", 44, 124);
-      context.fillText(
-        `SPACE ${vehicle.state.reflectorLocked ? "UNLOCK" : "LOCK"} DISH  R RESTART  1/2 LEVEL  F3 DEBUG`,
-        44,
-        142,
-      );
-      context.fillStyle = "#e2dba9";
+      context.font = "600 18px Trebuchet MS, sans-serif";
+      context.fillText(level.name, 40, 46);
       context.textAlign = "right";
-      context.fillText(`LEVEL ${levelIndex + 1} / ${LEVELS.length}   ·   PRESS 1 OR 2`, 936, 40);
-      context.fillStyle = scene.receiverCharged ? "#f4d988" : "#b8cdb5";
+      context.fillStyle = "#d7c98f";
+      context.font = "600 11px Trebuchet MS, sans-serif";
+      context.fillText(`LEVEL ${levelIndex + 1} / ${LEVELS.length}`, 440, 44);
+      context.textAlign = "left";
+      context.fillStyle = "#b8cdb5";
+      context.font = "12px Trebuchet MS, sans-serif";
+      context.fillText(level.subtitle, 40, 65);
+
+      context.fillStyle = "#e6dcae";
+      context.font = "12px Trebuchet MS, sans-serif";
+      level.tutorial.forEach((line, index) => {
+        context.fillText(line, 40, 88 + index * 16);
+      });
+
+      context.fillStyle = "#a9c2a8";
+      context.font = "11px Trebuchet MS, sans-serif";
+      const controlY = level.tutorial.length > 2 ? 145 : 129;
+      context.fillText("W/S or ↑/↓ DRIVE   ·   A/D STEER   ·   MOUSE AIM", 40, controlY);
       context.fillText(
-        scene.receiverCharged ? "VALID REFLECTED BEAM" : "BOUNCE BEAM OFF A WALL",
-        936,
-        59,
+        `SPACE ${vehicle.state.reflectorLocked ? "UNLOCK" : "LOCK"} AIM   ·   R RESTART   ·   M MUTE   ·   F3 DEBUG`,
+        40,
+        controlY + 15,
       );
-      const chargedCount = receiverProgress.filter((receiver) => receiver.activated).length;
+
+      context.fillStyle = "rgba(13, 26, 30, 0.9)";
+      context.beginPath();
+      context.roundRect(650, 18, 288, 168, 14);
+      context.fill();
+      context.strokeStyle = "rgba(223, 218, 172, 0.18)";
+      context.stroke();
       context.fillStyle = "#f3efd8";
-      context.fillText(`NODES ${chargedCount} / ${receiverProgress.length}`, 936, 80);
+      context.textAlign = "left";
+      context.font = "600 14px Trebuchet MS, sans-serif";
+      context.fillText("LIGHT ROUTING", 668, 43);
+      context.textAlign = "right";
+      context.font = "600 12px Trebuchet MS, sans-serif";
+      context.fillStyle = level.timeLimit
+        ? level.timeLimit - levelTime <= 20 ? "#ff9d81" : "#e2dba9"
+        : "#b8cdb5";
+      context.fillText(
+        level.timeLimit
+          ? `TIME ${this.formatTime(Math.max(0, level.timeLimit - levelTime))}`
+          : "NO TIMER",
+        805,
+        43,
+      );
+      context.textAlign = "center";
+      context.fillStyle = muted ? "#d9a89a" : "#c8dfb5";
+      context.font = "600 10px Trebuchet MS, sans-serif";
+      context.beginPath();
+      context.roundRect(858, 27, 62, 24, 8);
+      context.fillStyle = "rgba(107, 133, 100, 0.32)";
+      context.fill();
+      context.strokeStyle = "rgba(211, 226, 190, 0.3)";
+      context.stroke();
+      context.fillStyle = muted ? "#f0b2a1" : "#d3e5bb";
+      context.fillText(muted ? "SOUND OFF" : "SOUND ON", 889, 43);
+
+      context.textAlign = "left";
+      context.font = "11px Trebuchet MS, sans-serif";
+      receiverProgress.forEach((status, index) => {
+        const receiver = level.receivers[index];
+        const y = 70 + index * 25;
+        const active = status.activated;
+        context.fillStyle = active ? level.accent : "#c9d2bd";
+        context.fillText(receiver.label || receiver.id, 668, y);
+        context.fillStyle = "rgba(221, 229, 205, 0.16)";
+        context.beginPath();
+        context.roundRect(748, y - 9, 113, 7, 4);
+        context.fill();
+        context.fillStyle = active ? level.accent : "#a8c8a9";
+        context.beginPath();
+        context.roundRect(748, y - 9, 113 * (status.charge / 100), 7, 4);
+        context.fill();
+        context.textAlign = "right";
+        context.fillStyle = active ? level.accent : "#d5d9c6";
+        context.fillText(`${Math.floor(status.charge)}%`, 910, y);
+        context.textAlign = "left";
+      });
+      const objectiveY = 76 + receiverProgress.length * 25;
+      const chargedCount = receiverProgress.filter((receiver) => receiver.activated).length;
+      context.fillStyle = "#e2dba9";
+      context.font = "600 10px Trebuchet MS, sans-serif";
+      context.fillText(
+        `OBJECTIVES ${chargedCount}/${receiverProgress.length}   ·   DISH ${Math.round(
+          (vehicle.state.reflectorRotation * 180) / Math.PI,
+        )}° ${vehicle.state.reflectorLocked ? "LOCKED" : "AIMING"}`,
+        668,
+        objectiveY,
+      );
       const hazardStatus = hazards.some((hazard) => hazard.state === "active")
-        ? "BRANCH KNOT ACTIVE"
+        ? "KNOT ACTIVE — MOVE CLEAR"
         : hazards.some((hazard) => hazard.state === "warning")
-          ? "BRANCH KNOT WARNING"
-          : "";
-      context.fillStyle = hazardStatus.includes("ACTIVE") ? "#ff9c77" : "#f1d991";
-      context.fillText(hazardStatus, 936, 101);
-      if (state.debugCollisions) {
-        context.fillStyle = "#ff8be6";
-        context.fillText("COLLISION DEBUG", 936, 122);
-      }
+          ? "KNOT WARNING — REPOSITION"
+          : "ROUTE THE BEAM VIA A WALL";
+      context.fillStyle = hazards.some((hazard) => hazard.state !== "inactive") ? "#ffac86" : "#b8cdb5";
+      context.fillText(hazardStatus, 668, objectiveY + 17);
+      context.textAlign = "right";
+      context.fillStyle = state.debugCollisions ? "#ff8be6" : "rgba(0,0,0,0)";
+      context.fillText(state.debugCollisions ? "DEBUG" : "", 920, objectiveY + 17);
       context.restore();
 
-      if (gameOver) {
-        this.drawFailureOverlay();
+      if (outcome !== "playing") {
+        this.drawOutcomeOverlay(outcome);
       }
     }
 
-    drawFailureOverlay() {
+    formatTime(seconds) {
+      const minutes = Math.floor(seconds / 60);
+      const remainingSeconds = Math.floor(seconds % 60).toString().padStart(2, "0");
+      return `${minutes}:${remainingSeconds}`;
+    }
+
+    drawOutcomeOverlay(outcome) {
       const context = this.context;
+      const success = outcome === "victory";
+      const title = success ? "SUNLIGHT, PERFECTLY ROUTED" : "THE CANOPY CAUGHT YOU";
+      const description = success
+        ? "Every receiver is glowing. The terrace is in balance."
+        : outcome === "timeout"
+          ? "The last light faded before every node could charge."
+          : "An active branch knot tangled the solar cart.";
       context.save();
-      context.fillStyle = "rgba(10, 19, 23, 0.78)";
+      context.fillStyle = success ? "rgba(10, 25, 23, 0.68)" : "rgba(10, 19, 23, 0.78)";
       context.fillRect(0, 0, WIDTH, HEIGHT);
-      context.fillStyle = "#241f1c";
-      context.strokeStyle = "#d1845c";
+      context.fillStyle = success ? "#1d3029" : "#241f1c";
+      context.strokeStyle = success ? "#d8ce8e" : "#d1845c";
       context.lineWidth = 2;
       context.beginPath();
-      context.roundRect(258, 220, 444, 158, 18);
+      context.roundRect(236, 214, 488, 172, 18);
       context.fill();
       context.stroke();
-      context.fillStyle = "#f3d9b2";
       context.textAlign = "center";
-      context.font = "600 28px Trebuchet MS, sans-serif";
-      context.fillText("THE CANOPY CAUGHT YOU", WIDTH / 2, 272);
-      context.fillStyle = "#c9c4aa";
+      context.fillStyle = success ? "#f3efd8" : "#f3d9b2";
+      context.font = "600 26px Trebuchet MS, sans-serif";
+      context.fillText(title, WIDTH / 2, 268);
+      context.fillStyle = "#c9cdb8";
       context.font = "16px Trebuchet MS, sans-serif";
-      context.fillText("An active branch knot tangled the solar cart.", WIDTH / 2, 308);
-      context.fillStyle = "#f3d982";
+      context.fillText(description, WIDTH / 2, 307);
+      context.fillStyle = success ? "#f3d982" : "#f3d982";
       context.font = "600 14px Trebuchet MS, sans-serif";
-      context.fillText("PRESS R TO RESTART", WIDTH / 2, 346);
+      context.fillText("R RESTART   ·   1 / 2 SELECT LEVEL", WIDTH / 2, 350);
       context.restore();
     }
   }
@@ -1808,10 +2053,26 @@
       this.receiverManager = new ReceiverManager();
       this.hazardManager = new HazardManager(LEVELS);
       this.hazards = [];
+      this.audio = new AudioSystem();
+      this.opticalScene = null;
+      this.previousBumperSignature = "";
+      this.previousHazardStates = [];
+      this.reflectorSoundCooldown = 0;
+      this.chargeSoundCooldown = 0;
+      this.engineSoundActive = false;
+      this.lastReflectorTarget = state.vehicle.targetReflectorRotation;
       this.renderer = new Renderer(this.context);
       this.hud = new HUD(this.context);
       this.lastFrameTime = 0;
       this.frame = this.frame.bind(this);
+      this.canvas.addEventListener("pointerdown", (event) => {
+        const bounds = this.canvas.getBoundingClientRect();
+        const x = ((event.clientX - bounds.left) / bounds.width) * WIDTH;
+        const y = ((event.clientY - bounds.top) / bounds.height) * HEIGHT;
+        if (x >= 858 && x <= 920 && y >= 27 && y <= 51) {
+          this.toggleMute();
+        }
+      });
     }
 
     start() {
@@ -1841,11 +2102,16 @@
         this.restart();
         return;
       }
-      if (state.gameOver) {
-        return;
+      if (pressed.has("KeyM")) {
+        this.toggleMute();
       }
       if (pressed.has("F3")) {
         state.debugCollisions = !state.debugCollisions;
+      }
+      if (pressed.has("Digit1")) this.selectLevel(0);
+      if (pressed.has("Digit2")) this.selectLevel(1);
+      if (state.gameOver) {
+        return;
       }
       if (pressed.has("Space")) {
         state.vehicle.reflectorLocked = !state.vehicle.reflectorLocked;
@@ -1853,13 +2119,33 @@
           state.vehicle.targetReflectorRotation = state.vehicle.reflectorRotation;
         }
       }
-      if (pressed.has("Digit1")) this.levelManager.selectLevel(0);
-      if (pressed.has("Digit2")) this.levelManager.selectLevel(1);
-
       this.vehicle.aimAt(this.input.pointerPosition);
       this.physics.update(state.player, deltaTime);
+      state.levelTime += deltaTime;
+      this.reflectorSoundCooldown = Math.max(0, this.reflectorSoundCooldown - deltaTime);
+      this.chargeSoundCooldown = Math.max(0, this.chargeSoundCooldown - deltaTime);
+
+      const targetAngleDelta = Math.abs(
+        Math.atan2(
+          Math.sin(state.vehicle.targetReflectorRotation - this.lastReflectorTarget),
+          Math.cos(state.vehicle.targetReflectorRotation - this.lastReflectorTarget),
+        ),
+      );
+      if (targetAngleDelta > 0.075 && this.reflectorSoundCooldown === 0) {
+        this.audio.play("reflector");
+        this.reflectorSoundCooldown = 0.16;
+      }
+      this.lastReflectorTarget = state.vehicle.targetReflectorRotation;
+
       this.hazards = this.hazardManager.update(state.currentLevel, deltaTime);
       const hazards = this.hazards;
+      hazards.forEach((hazard, index) => {
+        if (hazard.state === "warning" && this.previousHazardStates[index] !== "warning") {
+          this.audio.play("warning");
+        }
+        this.previousHazardStates[index] = hazard.state;
+      });
+
       const hazardColliders = hazards
         .filter((hazard) => hazard.state === "active")
         .map((hazard) => ({
@@ -1876,28 +2162,74 @@
         deltaTime,
         [...SOLID_COLLIDERS, ...hazardColliders],
       );
+      const isMoving = Math.abs(state.vehicle.velocity.x) > 8;
+      if (isMoving !== this.engineSoundActive) {
+        this.audio.setEngine(isMoving, state.vehicle.velocity.x);
+        this.engineSoundActive = isMoving;
+      } else if (isMoving) {
+        this.audio.setEngine(true, state.vehicle.velocity.x);
+      }
       if (impact && impact.category === "hazard") {
-        state.gameOver = true;
+        this.finish("failure");
         return;
       }
 
-      const opticalScene = this.optics.getScene(this.levelManager.currentLevel, this.vehicle);
+      if (this.levelManager.currentLevel.timeLimit &&
+          state.levelTime >= this.levelManager.currentLevel.timeLimit) {
+        this.finish("timeout");
+        return;
+      }
+
+      this.opticalScene = this.optics.getScene(this.levelManager.currentLevel, this.vehicle);
+      const bumperSignature = this.opticalScene.reflections
+        .filter((reflection) => reflection.type === "bumper")
+        .map((reflection) => reflection.surfaceIndex)
+        .join(",");
+      if (bumperSignature && bumperSignature !== this.previousBumperSignature) {
+        this.audio.play("reflection");
+      }
+      this.previousBumperSignature = bumperSignature;
+
+      const progressBefore = state.receiverProgress[state.currentLevel].map((node) => node.activated);
       this.receiverManager.update(
         state.currentLevel,
         this.levelManager.currentLevel.receivers,
-        opticalScene,
+        this.opticalScene,
         deltaTime,
       );
+      const progress = state.receiverProgress[state.currentLevel];
+      const activatedNode = progress.some((node, index) => node.activated && !progressBefore[index]);
+      const chargeableHit = this.opticalScene.receiverHits.some((hit) =>
+        progress.some((node) => node.id === hit.id && !node.activated),
+      );
+      if (activatedNode) {
+        this.audio.play("activation");
+      } else if (chargeableHit && this.chargeSoundCooldown === 0) {
+        this.audio.play("charge");
+        this.chargeSoundCooldown = 0.55;
+      }
+
+      if (progress.every((node) => node.activated)) {
+        this.finish("victory");
+      }
     }
 
     restart() {
       state.elapsedTime = 0;
+      state.levelTime = 0;
       state.currentLevel = 0;
       state.gameOver = false;
+      state.outcome = "playing";
       state.debugCollisions = false;
       this.receiverManager.reset();
       this.hazardManager.reset();
       this.hazards = [];
+      this.previousHazardStates = [];
+      this.previousBumperSignature = "";
+      this.opticalScene = null;
+      this.audio.setEngine(false, 0);
+      this.engineSoundActive = false;
+      this.resetVehicle();
       Object.assign(state.player, {
         x: 220,
         y: 438,
@@ -1906,6 +2238,11 @@
         velocityX: 0,
         velocityY: 0,
       });
+      this.input.pointerPosition = null;
+      this.lastFrameTime = 0;
+    }
+
+    resetVehicle() {
       Object.assign(state.vehicle, {
         position: { x: 540, y: 449 },
         velocity: { x: 0, y: 0 },
@@ -1917,18 +2254,62 @@
         suspensionOffset: 0,
         suspensionVelocity: 0,
         movementBob: 0,
-        reflectorRotation: 0.22,
-        targetReflectorRotation: 0.22,
+        reflectorRotation: 0,
+        targetReflectorRotation: 0,
         reflectorLocked: false,
         reflectorPivot: { x: 13, y: -31 },
       });
+      this.lastReflectorTarget = state.vehicle.targetReflectorRotation;
+    }
+
+    selectLevel(index) {
+      if (index < 0 || index >= LEVELS.length ||
+          (index === state.currentLevel && !state.gameOver)) {
+        return;
+      }
+      this.levelManager.selectLevel(index);
+      state.levelTime = 0;
+      state.gameOver = false;
+      state.outcome = "playing";
+      if (this.engineSoundActive) {
+        this.audio.setEngine(false, 0);
+        this.engineSoundActive = false;
+      }
+      const progress = state.receiverProgress[index];
+      progress.forEach((node) => {
+        node.charge = 0;
+        node.activated = false;
+        node.activatedAt = null;
+      });
+      this.resetVehicle();
       this.input.pointerPosition = null;
+      this.hazardManager.resetLevel(index);
+      this.hazards = [];
+      this.previousHazardStates = [];
+      this.previousBumperSignature = "";
+      this.opticalScene = null;
       this.lastFrameTime = 0;
+    }
+
+    finish(outcome) {
+      if (state.outcome !== "playing") {
+        return;
+      }
+      state.outcome = outcome;
+      state.gameOver = true;
+      this.audio.setEngine(false, 0);
+      this.engineSoundActive = false;
+      this.audio.play(outcome === "victory" ? "victory" : "failure");
+    }
+
+    toggleMute() {
+      state.muted = !state.muted;
+      this.audio.setMuted(state.muted);
     }
 
     render() {
       const level = this.levelManager.currentLevel;
-      const opticalScene = this.optics.getScene(level, this.vehicle);
+      const opticalScene = this.opticalScene || this.optics.getScene(level, this.vehicle);
       const hazards = this.hazards;
       const colliders = [
         ...SOLID_COLLIDERS,
@@ -1965,10 +2346,11 @@
         level,
         state.currentLevel,
         this.vehicle,
-        opticalScene,
         receiverProgress,
         hazards,
-        state.gameOver,
+        state.levelTime,
+        state.outcome,
+        state.muted,
       );
     }
   }
