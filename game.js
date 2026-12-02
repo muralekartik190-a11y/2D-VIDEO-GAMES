@@ -3,6 +3,8 @@
 
   const WIDTH = 960;
   const HEIGHT = 600;
+  const REFLECTOR_RADIUS = 41;
+  const REFLECTOR_DEPTH = 31;
 
   const LEVELS = [
     {
@@ -11,9 +13,10 @@
       sky: ["#203e42", "#83a875"],
       ground: "#334e3e",
       accent: "#f4d988",
-      beam: "rgba(255, 238, 172, 0.2)",
+      beam: "rgba(255, 238, 172, 0.62)",
       night: false,
       sun: { x: 760, y: 142 },
+      receiver: { x: 512, y: 250, radius: 15 },
       foliage: ["#54784c", "#405f46", "#71915a"],
     },
     {
@@ -22,9 +25,10 @@
       sky: ["#171e3c", "#465875"],
       ground: "#34434b",
       accent: "#c5e8e4",
-      beam: "rgba(179, 226, 242, 0.2)",
+      beam: "rgba(179, 226, 242, 0.62)",
       night: true,
       sun: { x: 752, y: 135 },
+      receiver: { x: 518, y: 250, radius: 15 },
       foliage: ["#42625d", "#354b55", "#608078"],
     },
   ];
@@ -161,6 +165,31 @@
       };
     }
 
+    getReflectorAngle() {
+      return this.state.rotation + this.state.reflectorRotation;
+    }
+
+    getReflectorPoint(localX, localY) {
+      const pivot = this.getPivotPosition();
+      const angle = this.getReflectorAngle();
+      const cos = Math.cos(angle);
+      const sin = Math.sin(angle);
+      return {
+        x: pivot.x + localX * cos - localY * sin,
+        y: pivot.y + localX * sin + localY * cos,
+      };
+    }
+
+    getReflectorSurface() {
+      return {
+        type: "parabola",
+        origin: this.getPivotPosition(),
+        angle: this.getReflectorAngle(),
+        radius: REFLECTOR_RADIUS,
+        depth: REFLECTOR_DEPTH,
+      };
+    }
+
     aimAt(pointerPosition) {
       if (this.state.reflectorLocked || !pointerPosition) {
         return;
@@ -242,11 +271,171 @@
 
   class Optics {
     getScene(level, vehicle) {
+      const source = level.sun;
+      const surfaces = [vehicle.getReflectorSurface(), ...(level.extraReflectors ?? [])];
+      const vertex = vehicle.getReflectorPoint(0, REFLECTOR_DEPTH);
+      const incoming = this.normalize(this.subtract(vertex, source));
+      const trace = this.traceMultipleReflections(source, incoming, surfaces, 3);
+      const finalReflection = trace.reflections[trace.reflections.length - 1];
+      const targetDirection = finalReflection
+        ? this.normalize(this.subtract(level.receiver, finalReflection.point))
+        : { x: 0, y: 0 };
+      const alignment = finalReflection
+        ? Math.acos(Math.max(-1, Math.min(1, this.dot(trace.direction, targetDirection))))
+        : Math.PI;
+      const targetDistance = finalReflection
+        ? Math.hypot(level.receiver.x - finalReflection.point.x, level.receiver.y - finalReflection.point.y)
+        : Infinity;
+      const missDistance = finalReflection
+        ? Math.abs(this.cross(trace.direction, this.subtract(level.receiver, finalReflection.point)))
+        : Infinity;
+
       return {
-        source: level.sun,
-        target: vehicle.getPivotPosition(),
+        source,
+        receiver: level.receiver,
+        segments: trace.segments,
+        reflections: trace.reflections,
+        aligned: alignment < 0.075 && targetDistance > 0 && missDistance <= level.receiver.radius,
         beamColor: level.beam,
       };
+    }
+
+    traceMultipleReflections(origin, direction, surfaces, maxReflections = 3) {
+      const segments = [];
+      const reflections = [];
+      let rayOrigin = origin;
+      let rayDirection = this.normalize(direction);
+
+      for (let bounce = 0; bounce < maxReflections; bounce += 1) {
+        let closestHit = null;
+        surfaces.forEach((surface, surfaceIndex) => {
+          if (surface.type !== "parabola") {
+            return;
+          }
+          const hit = this.intersectParabola(rayOrigin, rayDirection, surface);
+          if (hit && (!closestHit || hit.distance < closestHit.distance)) {
+            closestHit = { ...hit, surfaceIndex };
+          }
+        });
+
+        if (!closestHit) {
+          segments.push({
+            start: rayOrigin,
+            end: this.add(rayOrigin, this.scale(rayDirection, 1200)),
+            reflected: reflections.length > 0,
+          });
+          return { segments, reflections, direction: rayDirection };
+        }
+
+        segments.push({
+          start: rayOrigin,
+          end: closestHit.point,
+          reflected: reflections.length > 0,
+        });
+        const outgoing = this.reflect(rayDirection, closestHit.normal);
+        reflections.push({
+          point: closestHit.point,
+          normal: closestHit.normal,
+          incoming: rayDirection,
+          outgoing,
+          surfaceIndex: closestHit.surfaceIndex,
+        });
+        rayOrigin = this.add(closestHit.point, this.scale(outgoing, 0.01));
+        rayDirection = outgoing;
+      }
+
+      segments.push({
+        start: rayOrigin,
+        end: this.add(rayOrigin, this.scale(rayDirection, 1200)),
+        reflected: reflections.length > 0,
+      });
+      return { segments, reflections, direction: rayDirection };
+    }
+
+    intersectParabola(origin, direction, surface) {
+      const cos = Math.cos(surface.angle);
+      const sin = Math.sin(surface.angle);
+      const offsetX = origin.x - surface.origin.x;
+      const offsetY = origin.y - surface.origin.y;
+      const localOrigin = {
+        x: offsetX * cos + offsetY * sin,
+        y: -offsetX * sin + offsetY * cos,
+      };
+      const localDirection = {
+        x: direction.x * cos + direction.y * sin,
+        y: -direction.x * sin + direction.y * cos,
+      };
+      const curve = surface.depth / (surface.radius * surface.radius);
+      const a = curve * localDirection.x * localDirection.x;
+      const b = 2 * curve * localOrigin.x * localDirection.x + localDirection.y;
+      const c = curve * localOrigin.x * localOrigin.x + localOrigin.y - surface.depth;
+      let roots = [];
+
+      if (Math.abs(a) < 1e-8) {
+        if (Math.abs(b) < 1e-8) {
+          return null;
+        }
+        roots = [-c / b];
+      } else {
+        const discriminant = b * b - 4 * a * c;
+        if (discriminant < 0) {
+          return null;
+        }
+        const root = Math.sqrt(discriminant);
+        roots = [(-b - root) / (2 * a), (-b + root) / (2 * a)];
+      }
+
+      for (const distance of roots.filter((root) => root > 0.01).sort((first, second) => first - second)) {
+        const localX = localOrigin.x + localDirection.x * distance;
+        if (Math.abs(localX) > surface.radius) {
+          continue;
+        }
+        const localY = localOrigin.y + localDirection.y * distance;
+        const localNormal = this.normalize({ x: -2 * curve * localX, y: -1 });
+        const normal = this.normalize({
+          x: localNormal.x * cos - localNormal.y * sin,
+          y: localNormal.x * sin + localNormal.y * cos,
+        });
+        return {
+          distance,
+          point: this.add(origin, this.scale(direction, distance)),
+          normal,
+        };
+      }
+      return null;
+    }
+
+    reflect(direction, normal) {
+      const incoming = this.normalize(direction);
+      const surfaceNormal = this.normalize(normal);
+      return this.normalize(
+        this.subtract(incoming, this.scale(surfaceNormal, 2 * this.dot(incoming, surfaceNormal))),
+      );
+    }
+
+    normalize(vector) {
+      const length = Math.hypot(vector.x, vector.y) || 1;
+      return { x: vector.x / length, y: vector.y / length };
+    }
+
+    subtract(first, second) {
+      return { x: first.x - second.x, y: first.y - second.y };
+    }
+
+    add(first, second) {
+      return { x: first.x + second.x, y: first.y + second.y };
+    }
+
+    scale(vector, scalar) {
+      return { x: vector.x * scalar, y: vector.y * scalar };
+    }
+
+    dot(first, second) {
+      return first.x * second.x + first.y * second.y;
+    }
+
+    cross(first, second) {
+      return first.x * second.y - first.y * second.x;
     }
   }
 
@@ -355,14 +544,12 @@
   }
 
   class Renderer {
-    constructor(context, optics) {
+    constructor(context) {
       this.context = context;
-      this.optics = optics;
     }
 
-    render(level, player, vehicle, elapsedTime) {
+    render(level, player, vehicle, scene, elapsedTime) {
       const context = this.context;
-      const scene = this.optics.getScene(level, vehicle);
       const sky = context.createLinearGradient(0, 0, 0, HEIGHT);
       sky.addColorStop(0, level.sky[0]);
       sky.addColorStop(1, level.sky[1]);
@@ -373,13 +560,14 @@
       this.drawAtmosphere(level, elapsedTime);
       this.drawHills(level);
       this.drawSun(scene.source, level.accent, level.night);
-      this.drawBeam(scene);
       this.drawDistantGarden(level, elapsedTime);
       this.drawTerraces(level);
       this.drawBonsai(level, { x: 181, y: 359, scale: 0.83, lean: -1 });
       this.drawBonsai(level, { x: 790, y: 351, scale: 0.98, lean: 1 });
       this.drawBonsai(level, { x: 504, y: 411, scale: 0.63, lean: -1 });
       this.drawGardenDetails(level, elapsedTime);
+      this.drawBeam(scene);
+      this.drawReceiver(scene, elapsedTime, level.accent);
       this.drawVehicle(vehicle, level);
       this.drawPlayer(player);
       this.drawFireflies(level, elapsedTime);
@@ -518,22 +706,57 @@
 
     drawBeam(scene) {
       const context = this.context;
-      const dx = scene.target.x - scene.source.x;
-      const dy = scene.target.y - scene.source.y;
-      const length = Math.hypot(dx, dy) || 1;
-      const normalX = -dy / length;
-      const normalY = dx / length;
-      const sourceWidth = 3;
-      const targetWidth = 20;
       context.save();
-      context.fillStyle = scene.beamColor;
       context.beginPath();
-      context.moveTo(scene.source.x + normalX * sourceWidth, scene.source.y + normalY * sourceWidth);
-      context.lineTo(scene.target.x + normalX * targetWidth, scene.target.y + normalY * targetWidth);
-      context.lineTo(scene.target.x - normalX * targetWidth, scene.target.y - normalY * targetWidth);
-      context.lineTo(scene.source.x - normalX * sourceWidth, scene.source.y - normalY * sourceWidth);
-      context.closePath();
-      context.fill();
+      context.rect(0, 0, WIDTH, HEIGHT);
+      context.clip();
+      context.lineCap = "round";
+
+      scene.segments.forEach((segment) => {
+        context.beginPath();
+        context.moveTo(segment.start.x, segment.start.y);
+        context.lineTo(segment.end.x, segment.end.y);
+        context.strokeStyle = scene.beamColor;
+        context.globalAlpha = segment.reflected ? (scene.aligned ? 1 : 0.72) : 0.68;
+        context.lineWidth = segment.reflected && scene.aligned ? 3 : 2;
+        context.shadowColor = scene.beamColor;
+        context.shadowBlur = segment.reflected ? (scene.aligned ? 20 : 11) : 8;
+        context.stroke();
+
+        context.shadowBlur = 0;
+        context.globalAlpha *= segment.reflected ? 0.8 : 0.55;
+        context.strokeStyle = "#fff4c4";
+        context.lineWidth = 0.8;
+        context.stroke();
+      });
+      context.restore();
+    }
+
+    drawReceiver(scene, elapsedTime, accent) {
+      const context = this.context;
+      const receiver = scene.receiver;
+      const pulse = 0.75 + Math.sin(elapsedTime * 3) * 0.12;
+      context.save();
+      context.globalAlpha = scene.aligned ? pulse : 0.52;
+      context.strokeStyle = scene.aligned ? accent : "#a8b8a6";
+      context.lineWidth = scene.aligned ? 2.5 : 1.5;
+      context.shadowColor = accent;
+      context.shadowBlur = scene.aligned ? 17 : 5;
+      context.beginPath();
+      context.arc(receiver.x, receiver.y, receiver.radius, 0, Math.PI * 2);
+      context.stroke();
+      context.beginPath();
+      context.moveTo(receiver.x - receiver.radius - 6, receiver.y);
+      context.lineTo(receiver.x + receiver.radius + 6, receiver.y);
+      context.moveTo(receiver.x, receiver.y - receiver.radius - 6);
+      context.lineTo(receiver.x, receiver.y + receiver.radius + 6);
+      context.stroke();
+      if (scene.aligned) {
+        context.fillStyle = accent;
+        context.beginPath();
+        context.arc(receiver.x, receiver.y, 4, 0, Math.PI * 2);
+        context.fill();
+      }
       context.restore();
     }
 
@@ -814,9 +1037,9 @@
       context.strokeStyle = "#e8d59b";
       context.lineWidth = 2;
       context.beginPath();
-      context.moveTo(-41, 0);
-      context.quadraticCurveTo(0, 31, 41, 0);
-      context.quadraticCurveTo(0, 25, -41, 0);
+      context.moveTo(-REFLECTOR_RADIUS, 0);
+      context.quadraticCurveTo(0, REFLECTOR_DEPTH * 2, REFLECTOR_RADIUS, 0);
+      context.quadraticCurveTo(0, (REFLECTOR_DEPTH - 6) * 2, -REFLECTOR_RADIUS, 0);
       context.closePath();
       context.fill();
       context.stroke();
@@ -825,7 +1048,7 @@
       context.lineWidth = 1.4;
       context.beginPath();
       context.moveTo(-36, -1);
-      context.quadraticCurveTo(0, 27, 36, -1);
+      context.quadraticCurveTo(0, (REFLECTOR_DEPTH - 4) * 2, 36, -1);
       context.stroke();
 
       context.strokeStyle = "#c99b54";
@@ -922,7 +1145,7 @@
       this.context = context;
     }
 
-    render(level, levelIndex, vehicle) {
+    render(level, levelIndex, vehicle, scene) {
       const context = this.context;
       context.save();
       context.fillStyle = "rgba(13, 26, 30, 0.72)";
@@ -947,6 +1170,8 @@
       context.fillStyle = "#e2dba9";
       context.textAlign = "right";
       context.fillText(`LEVEL ${levelIndex + 1} / ${LEVELS.length}   ·   PRESS 1 OR 2`, 936, 40);
+      context.fillStyle = scene.aligned ? "#f4d988" : "#b8cdb5";
+      context.fillText(scene.aligned ? "BEAM ALIGNED" : "AIM BEAM AT THE TARGET", 936, 59);
       context.restore();
     }
   }
@@ -962,7 +1187,7 @@
       this.physics = new Physics(this.collision);
       this.optics = new Optics();
       this.levelManager = new LevelManager();
-      this.renderer = new Renderer(this.context, this.optics);
+      this.renderer = new Renderer(this.context);
       this.hud = new HUD(this.context);
       this.lastFrameTime = 0;
       this.frame = this.frame.bind(this);
@@ -1042,8 +1267,9 @@
 
     render() {
       const level = this.levelManager.currentLevel;
-      this.renderer.render(level, state.player, this.vehicle, state.elapsedTime);
-      this.hud.render(level, state.currentLevel, this.vehicle);
+      const opticalScene = this.optics.getScene(level, this.vehicle);
+      this.renderer.render(level, state.player, this.vehicle, opticalScene, state.elapsedTime);
+      this.hud.render(level, state.currentLevel, this.vehicle, opticalScene);
     }
   }
 
